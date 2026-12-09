@@ -117,7 +117,7 @@ The project advances in phases per [docs/development-plan.md](./docs/development
 
 **End-to-end test**: `bash backend/scripts/e2e-test.sh` (44 assertions green on the three-service stack — auth chain/rotation/revocation, real-data reads across 13 modules, CRUD writes, app registration/login and public reads, guest comments, SSE/CORS)
 
-**In progress / planned**
+**In progress**
 
 - Interaction write paths (like/unlike/watch ledger), the five audit modules, RBAC tenant gate, menu/permission-point management, files/OSS, stats, internal_message, tasks
 - Replay regression rig (request/response replay comparison, normalizing comparator + exemption set)

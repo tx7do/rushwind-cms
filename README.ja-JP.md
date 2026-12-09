@@ -117,7 +117,7 @@ CI（[.github/workflows/ci.yml](./.github/workflows/ci.yml) 参照）は同じ�
 
 **エンドツーエンドテスト**：`bash backend/scripts/e2e-test.sh`（3 サービススタックで 44 アサーションすべてグリーン — 認証チェーン / ローテーション / 失効、13 モジュールの実データ読み取り、CRUD 書き込み、app 登録・ログインと公開読み取り、ゲストコメント、SSE / CORS）
 
-**進行中 / 計画**
+**進行中**
 
 - インタラクション書き込みパス（like/unlike/watch ledger）、監査 5 モジュール、RBAC テナントゲート、メニュー / 権限ポイント管理、ファイル / OSS、統計、internal_message、タスク
 - リプレイ回帰リグ（リクエスト / レスポンスのリプレイ比較、正規化コンパレーター + 除外セット）

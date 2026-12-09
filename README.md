@@ -117,7 +117,7 @@ CI（见 [.github/workflows/ci.yml](./.github/workflows/ci.yml)）执行同样�
 
 **端到端测试**：`bash backend/scripts/e2e-test.sh`（三服务栈 44 项断言全绿——认证链/轮换/吊销、13 个模块真实数据读、CRUD 写、app 注册登录与公开读、游客评论、SSE/CORS）
 
-**进行中 / 规划**
+**进行中**
 
 - 互动写路径（like/unlike/watch ledger）、审计五件套、RBAC 租户门、菜单/权限点管理、文件/OSS、统计、internal_message、任务
 - 回放回归台架（请求/响应回放比对，归一比较器 + 豁免集）
