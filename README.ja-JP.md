@@ -157,3 +157,9 @@ rushwind-cms/
 ## お問い合わせ
 
 - WeChat 個人 ID：`yang_lin_bo`（備考：`rushwind-cms`）
+
+<div align="center">
+
+**其疾如風。**——『孫子兵法』軍争篇
+
+</div>

@@ -157,3 +157,9 @@ rushwind-cms/
 ## Contact
 
 - WeChat: `yang_lin_bo` (please mention `rushwind-cms`)
+
+<div align="center">
+
+**"Swift as the wind."** — Sun Tzu, *The Art of War* (「其疾如風」)
+
+</div>

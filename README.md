@@ -157,3 +157,9 @@ rushwind-cms/
 ## 联系我们
 
 - 微信个人号：`yang_lin_bo`（备注：`rushwind-cms`）
+
+<div align="center">
+
+**其疾如风。**——《孙子兵法 · 军争篇》
+
+</div>
