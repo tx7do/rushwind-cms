@@ -3,7 +3,7 @@
 本目录是 `frontend/app/` 快照**唯一被允许的**对上游偏离：
 
 - `overlay/<frontend>/` — logo / favicon 等二进制资产，同步后原样覆盖进快照。
-  来源：rushwind 仓的 RushWind 品牌资产（与 rushwind-admin 的 overlay 同源）。
+  来源：rushwind-admin 仓 docs/brand 母版程序化生成的 RushWind 标（与 rushwind-admin 的 overlay 同源）。
   flutter_app 无二进制覆写——启动器图标在原生工程里，仅做字符串替换。
 - `apply-brand.sh` — 声明文件的品牌文案替换表（快照默认品牌字样 → RushWind / 锐风）。
 
