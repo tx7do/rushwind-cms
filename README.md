@@ -2,7 +2,7 @@
 
 <img src="docs/brand/rushwind-icon.svg" alt="RushWind CMS" width="128">
 
-# RushWind CMS
+# RushWind CMS · 疾风
 
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.81+-DEA584?logo=rust)](https://www.rust-lang.org/)
