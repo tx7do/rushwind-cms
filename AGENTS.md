@@ -66,7 +66,7 @@ docs/                           专题文档（development-plan 等）
 
 ## 文档索引
 
-- 根 README（三语）：[README.md](./README.md) / [README.en-US.md](./README.en-US.md) / [README.ja-JP.md](./README.ja-JP.md)
+- 根 README（三语）：[README.md](./README.md) / [README.zh-CN.md](./README.zh-CN.md) / [README.ja-JP.md](./README.ja-JP.md)
 - 后端：[backend/AGENTS.md](./backend/AGENTS.md)（后端规范单一事实源：分层模板、生成器、约定、Checklist）
 - 开发计划与进度：`docs/development-plan.md`（阶段推进的唯一事实源）
 - 前端快照模型：[frontend/README.md](./frontend/README.md)（同步 / 品牌覆写 / 双清单门总览）
