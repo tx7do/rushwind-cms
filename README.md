@@ -4,6 +4,8 @@
 
 # RushWind CMS · 疾风
 
+**Full-stack headless content platform in Rust: proto-contract-driven, five frontends, zero hand-written routes**
+
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.81+-DEA584?logo=rust)](https://www.rust-lang.org/)
 [![last commit](https://img.shields.io/github/last-commit/tx7do/rushwind-cms?label=last%20commit&color=8A8A2E)](https://github.com/tx7do/rushwind-cms/commits)
