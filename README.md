@@ -9,6 +9,7 @@
 [![last commit](https://img.shields.io/github/last-commit/tx7do/rushwind-cms?label=last%20commit&color=8A8A2E)](https://github.com/tx7do/rushwind-cms/commits)
 [![PRs Welcome](https://img.shields.io/badge/PRs-Welcome-2EA043)](https://github.com/tx7do/rushwind-cms/pulls)
 [![CI](https://github.com/tx7do/rushwind-cms/actions/workflows/ci.yml/badge.svg)](https://github.com/tx7do/rushwind-cms/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/tx7do/rushwind-cms/graph/badge.svg)](https://codecov.io/gh/tx7do/rushwind-cms)
 
 **English** | [中文](./README.zh-CN.md) | [日本語](./README.ja-JP.md)
 
