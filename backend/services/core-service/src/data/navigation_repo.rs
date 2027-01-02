@@ -39,3 +39,96 @@ pub async fn delete_navigations(db: &DatabaseConnection, id: i64) -> StatusResul
         .map_err(db_status)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+    use sea_orm::Set;
+
+    fn navigation(id: i64) -> navigations::Model {
+        navigations::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: None,
+            name: Some(format!("nav-{id}")),
+            location: Some("HEADER".into()),
+            locale: Some("zh-CN".into()),
+            is_active: Some(true),
+        }
+    }
+
+    #[tokio::test]
+    async fn navigations_by_id_answers_the_row_or_the_labelled_not_found() {
+        let state = Script::new().q([navigation(4)]).state();
+        let got = navigations_by_id(&state.db, 4).await.unwrap();
+        assert_eq!((got.id, got.name.as_deref()), (4, Some("nav-4")));
+        assert!(sql_log(&state.db)[0].contains(r#""navigations"."id" = $1"#));
+        let state = Script::new().none().state();
+        let err = navigations_by_id(&state.db, 4).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "navigations not found")
+        );
+        let err = navigations_by_id(&state_bare().db, 4).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_update_and_delete_speak_the_expected_statements() {
+        let fresh = navigations::ActiveModel {
+            name: Set(Some("主导航".into())),
+            ..Default::default()
+        };
+        let state = Script::new().q([navigation(4)]).state();
+        let inserted = insert_navigations(&state.db, fresh.clone()).await.unwrap();
+        assert_eq!(inserted.id, 4);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("INSERT INTO \"navigations\""),
+            "{}",
+            log[0]
+        );
+        let err = insert_navigations(&state_bare().db, fresh)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let state = Script::new().q([navigation(4)]).state();
+        let updated = update_navigations(
+            &state.db,
+            navigations::ActiveModel {
+                is_active: Set(Some(false)),
+                ..navigation(4).into()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.id, 4);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("UPDATE \"navigations\""), "{}", log[0]);
+        let err = update_navigations(
+            &state_bare().db,
+            navigations::ActiveModel {
+                is_active: Set(Some(false)),
+                ..navigation(4).into()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let state = Script::new().exec(1).state();
+        delete_navigations(&state.db, 4).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"navigations\""));
+        let err = delete_navigations(&state_bare().db, 4).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

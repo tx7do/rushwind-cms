@@ -40,3 +40,108 @@ pub async fn delete_users(db: &DatabaseConnection, id: i64) -> StatusResult<()> 
         .map_err(db_status)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+    use sea_orm::Set;
+
+    fn user(id: i64) -> sys_users::Model {
+        sys_users::Model {
+            id,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            remark: None,
+            tenant_id: Some(2),
+            username: Some(format!("user{id}")),
+            nickname: None,
+            realname: None,
+            email: None,
+            mobile: None,
+            telephone: None,
+            avatar: None,
+            address: None,
+            region: None,
+            description: None,
+            gender: None,
+            last_login_at: None,
+            last_login_ip: None,
+            locked_until: None,
+            status: Some("NORMAL".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn users_by_id_answers_the_row_or_the_labelled_not_found() {
+        let state = Script::new().q([user(7)]).state();
+        let got = users_by_id(&state.db, 7).await.unwrap();
+        assert_eq!((got.id, got.username.as_deref()), (7, Some("user7")));
+        assert!(sql_log(&state.db)[0].contains(r#""sys_users"."id" = $1"#));
+        let state = Script::new().none().state();
+        let err = users_by_id(&state.db, 7).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "users not found")
+        );
+        let err = users_by_id(&state_bare().db, 7).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_update_and_delete_speak_the_expected_statements() {
+        let fresh = sys_users::ActiveModel {
+            username: Set(Some("alice".into())),
+            status: Set(Some("NORMAL".into())),
+            ..Default::default()
+        };
+        let state = Script::new().q([user(7)]).state();
+        let inserted = insert_users(&state.db, fresh.clone()).await.unwrap();
+        assert_eq!(inserted.id, 7);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_users\""),
+            "{}",
+            log[0]
+        );
+        let err = insert_users(&state_bare().db, fresh).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let state = Script::new().q([user(7)]).state();
+        let updated = update_users(
+            &state.db,
+            sys_users::ActiveModel {
+                nickname: Set(Some("爱丽丝".into())),
+                ..user(7).into()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.id, 7);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("UPDATE \"sys_users\""), "{}", log[0]);
+        assert!(log[0].contains(r#""sys_users"."id" = $2"#), "{}", log[0]);
+        let err = update_users(
+            &state_bare().db,
+            sys_users::ActiveModel {
+                nickname: Set(Some("爱丽丝".into())),
+                ..user(7).into()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let state = Script::new().exec(1).state();
+        delete_users(&state.db, 7).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_users\""));
+        let err = delete_users(&state_bare().db, 7).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

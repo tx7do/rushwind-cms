@@ -724,7 +724,8 @@ fn alt_match_len(word: &str, pos: usize, alt: &Alt, mode: CaseMode) -> Option<us
                 CaseMode::Upper => rest.starts_with(&(*lit).to_ascii_uppercase()),
                 CaseMode::Exact => rest.starts_with(lit),
                 CaseMode::Fold => {
-                    rest.len() >= lit.len() && rest[..lit.len()].eq_ignore_ascii_case(lit)
+                    rest.is_char_boundary(lit.len())
+                        && rest[..lit.len()].eq_ignore_ascii_case(lit)
                 }
             };
             hit.then_some(lit.len())
@@ -1732,5 +1733,1086 @@ mod tests {
         assert_eq!(pascal_case("HTTPServer"), "HttpServer");
         assert_eq!(pascal_case("admin_api"), "AdminApi");
         assert_eq!(pascal_case(""), "");
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::state::AppState;
+    use crate::test_support::{db_err, exec_n, sql_log, state_over};
+    use sea_orm::{DatabaseBackend, IntoMockRow, MockDatabase, MockRow};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use store::entities::sys_apis;
+
+    // ── the scripted database ────────────────────────────────────────
+
+    /// One scripted statement of the sync pipeline: the rows a SELECT
+    /// (or a RETURNING write) answers, a write without RETURNING
+    /// succeeding, or a failing read / write.
+    enum Step {
+        Rows(Vec<MockRow>),
+        Exec,
+        QErr,
+        EErr,
+    }
+
+    /// A state over the scripted statements. The mock keeps two
+    /// independent queues (reads, writes) consumed in execution order,
+    /// so each `Step` lands on the next statement of its kind.
+    fn state_of(steps: Vec<Step>) -> Arc<AppState> {
+        let mock =
+            steps
+                .into_iter()
+                .fold(
+                    MockDatabase::new(DatabaseBackend::Postgres),
+                    |db, step| match step {
+                        Step::Rows(rows) => db.append_query_results([rows]),
+                        Step::QErr => db.append_query_errors([db_err()]),
+                        Step::Exec => db.append_exec_results([exec_n(1)]),
+                        Step::EErr => db.append_exec_errors([db_err()]),
+                    },
+                );
+        state_over(mock.into_connection())
+    }
+
+    /// Every statement executed so far, drained from the mock's log in
+    /// execution order: its SQL and its bound values.
+    fn statements(db: &DatabaseConnection) -> Vec<(String, Vec<sea_orm::Value>)> {
+        db.clone()
+            .into_transaction_log()
+            .iter()
+            .flat_map(|t| t.statements())
+            .map(|s| {
+                (
+                    s.sql.clone(),
+                    s.values
+                        .as_ref()
+                        .map(|v| v.iter().cloned().collect())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    /// The string values a statement bound.
+    fn strings_of(values: &[sea_orm::Value]) -> Vec<String> {
+        values
+            .iter()
+            .filter_map(|v| match v {
+                sea_orm::Value::String(Some(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The integer values a statement bound.
+    fn ints_of(values: &[sea_orm::Value]) -> Vec<i64> {
+        values
+            .iter()
+            .filter_map(|v| match v {
+                sea_orm::Value::BigInt(Some(n)) => Some(*n),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // ── the row fixtures ─────────────────────────────────────────────
+
+    /// An entity row as the mock answers it.
+    fn row<M: sea_orm::ModelTrait>(model: M) -> MockRow {
+        model.into_mock_row()
+    }
+
+    /// A menu row carrying the derivation fields.
+    fn menu(
+        id: i64,
+        parent_id: i64,
+        path: Option<&str>,
+        typ: Option<&str>,
+        name: Option<&str>,
+    ) -> sys_menus::Model {
+        sys_menus::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            remark: None,
+            status: "ON".to_string(),
+            tenant_id: Some(0),
+            r#type: typ.map(str::to_string),
+            path: path.map(str::to_string),
+            redirect: None,
+            alias: None,
+            name: name.map(str::to_string),
+            component: None,
+            meta: None,
+            parent_id: Some(parent_id),
+        }
+    }
+
+    /// An enabled api row registered under its own operation id.
+    fn api(id: i64, module: &str, method: &str, path: &str) -> sys_apis::Model {
+        sys_apis::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            status: "ON".to_string(),
+            tenant_id: Some(0),
+            description: None,
+            module: Some(module.to_string()),
+            module_description: None,
+            operation: Some(format!("op{id}")),
+            path: Some(path.to_string()),
+            method: Some(method.to_string()),
+            scope: None,
+        }
+    }
+
+    fn group(id: i64, name: &str, module: &str) -> sys_permission_groups::Model {
+        sys_permission_groups::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            description: None,
+            status: "ON".to_string(),
+            sort_order: Some(1),
+            path: None,
+            tenant_id: None,
+            name: name.to_string(),
+            module: Some(module.to_string()),
+            parent_id: None,
+        }
+    }
+
+    /// A stored biz permission row.
+    fn perm(id: i64, code: &str) -> sys_permissions::Model {
+        sys_permissions::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            status: "ON".to_string(),
+            description: None,
+            tenant_id: Some(0),
+            name: code.to_string(),
+            code: code.to_string(),
+            group_id: None,
+        }
+    }
+
+    /// The RETURNING answer of one derived-binding insert: the new
+    /// row's id.
+    fn binding() -> MockRow {
+        BTreeMap::from([("id".to_string(), sea_orm::Value::BigInt(Some(1)))]).into_mock_row()
+    }
+
+    fn perm_draft(code: &str) -> PermDraft {
+        PermDraft {
+            name: code.to_string(),
+            code: code.to_string(),
+            menu_ids: vec![1],
+            api_ids: Vec::new(),
+            group_id: Some(3),
+        }
+    }
+
+    // ── the sync scripts ─────────────────────────────────────────────
+
+    /// The statement script of the full MERGE over a catalog `System`
+    /// with two menus (`User`, `Role`) and four registered apis, against
+    /// a store already holding the two view codes plus one stale code:
+    /// the two scans, the group truncate + rebuild, the baseline, the
+    /// update leg (per existing code: the in-place update, then the api
+    /// and the menu bindings replaced), the bulk insert, the insert leg's
+    /// bindings, and the cascade delete of the stale code.
+    fn merge_steps() -> Vec<Step> {
+        let rows = |ms: Vec<MockRow>| Step::Rows(ms);
+        vec![
+            rows(vec![
+                row(menu(3, 0, Some("/system"), Some("CATALOG"), Some("System"))),
+                row(menu(2, 3, Some("user"), Some("MENU"), Some("User"))),
+                row(menu(1, 3, Some("role"), Some("MENU"), Some("Role"))),
+            ]), // 0: the enabled menus
+            rows(vec![
+                row(api(11, "m", "GET", "/v1/users")),
+                row(api(12, "m", "POST", "/v1/users")),
+                row(api(13, "m", "GET", "/v1/roles")),
+                row(api(14, "m", "GET", "/v1/other-things")),
+            ]), // 1: the enabled apis
+            Step::Exec, // 2: TruncateBizGroup
+            rows(vec![
+                row(group(100, "未分类", "uncategorized")),
+                row(group(101, "System", "system")),
+            ]), // 3: the rebuilt groups (RETURNING)
+            rows(vec![
+                row(perm(50, "role:view")),
+                row(perm(51, "user:view")),
+                row(perm(99, "legacy:thing")),
+            ]), // 4: the MERGE baseline
+            rows(vec![row(perm(51, "user:view"))]), // 5: UpdateForSync user:view
+            Step::Exec, // 6: its api bindings cleared
+            rows(vec![binding()]), // 7: api 11 bound
+            Step::Exec, // 8: its menu bindings cleared
+            rows(vec![binding()]), // 9: menu 2 bound
+            rows(vec![row(perm(50, "role:view"))]), // 10: UpdateForSync role:view
+            Step::Exec, // 11
+            rows(vec![binding()]), // 12: api 13 bound
+            Step::Exec, // 13
+            rows(vec![binding()]), // 14: menu 1 bound
+            rows(vec![
+                row(perm(200, "system:dir")),
+                row(perm(201, "user:create")),
+                row(perm(202, "other-thing:view")),
+            ]), // 15: the insert leg (RETURNING)
+            rows(vec![binding()]), // 16: system:dir ← menu 3
+            rows(vec![binding()]), // 17: user:create ← api 12
+            rows(vec![binding()]), // 18: other-thing:view ← api 14
+            Step::Exec, // 19: DeleteByIDs: the permission rows
+            Step::Exec, // 20: …their api bindings
+            Step::Exec, // 21: …their menu bindings
+            Step::Exec, // 22: …their role grants
+        ]
+    }
+
+    /// The statement script of a derivation over the menu shapes: two
+    /// catalogs (one under a leading slash, one without — the default
+    /// module) each with a child, a BUTTON, an unknown type, a path-less
+    /// menu, and one registered api, against an empty store.
+    fn shape_steps() -> Vec<Step> {
+        vec![
+            Step::Rows(vec![
+                row(menu(11, 10, Some("jobs"), Some("MENU"), Some("Jobs"))),
+                row(menu(10, 0, Some("tools"), Some("CATALOG"), Some("Tools"))),
+                row(menu(9, 8, Some("profile"), Some("MENU"), Some("Profile"))),
+                row(menu(
+                    8,
+                    0,
+                    Some("/settings"),
+                    Some("CATALOG"),
+                    Some("Settings"),
+                )),
+                row(menu(7, 0, Some("/users"), Some("EXT"), Some("Users"))),
+                row(menu(6, 0, Some("/users"), Some("BUTTON"), Some("新增"))),
+                row(menu(5, 0, None, None, None)),
+            ]), // 0
+            Step::Rows(vec![row(api(11, "m", "GET", "/v1/users"))]), // 1
+            Step::Exec,                                              // 2
+            Step::Rows(vec![
+                row(group(100, "未分类", "uncategorized")),
+                row(group(101, "Tools", "biz")),
+                row(group(102, "Settings", "settings")),
+            ]), // 3
+            Step::Rows(vec![]),                                      // 4: nothing stored yet
+            Step::Rows(vec![
+                row(perm(200, "tool:dir")),
+                row(perm(201, "setting:dir")),
+                row(perm(202, "user")),
+                row(perm(203, "user:create")),
+                row(perm(204, "profile:view")),
+                row(perm(205, "job:view")),
+                row(perm(206, "user:view")),
+            ]), // 5: every derived code inserts
+            Step::Rows(vec![binding()]),                             // 6: tool:dir ← menu 10
+            Step::Rows(vec![binding()]),                             // 7: setting:dir ← menu 8
+            Step::Rows(vec![binding()]),                             // 8: user ← menu 7
+            Step::Rows(vec![binding()]),                             // 9: user:create ← menu 6
+            Step::Rows(vec![binding()]),                             // 10: profile:view ← menu 9
+            Step::Rows(vec![binding()]),                             // 11: job:view ← menu 11
+            Step::Rows(vec![binding()]),                             // 12: user:view ← api 11
+        ]
+    }
+
+    // ── map_entry ────────────────────────────────────────────────────
+
+    #[test]
+    fn map_entry_appends_new_modules_and_returns_theirs_in_insertion_order() {
+        let mut map: Vec<(String, Vec<usize>)> = Vec::new();
+        map_entry(&mut map, "b").push(1);
+        map_entry(&mut map, "a").push(2);
+        // A known module hands back its own index list.
+        map_entry(&mut map, "b").push(3);
+        map_entry(&mut map, "b").extend([4, 5]);
+        assert_eq!(
+            map,
+            [
+                ("b".to_string(), vec![1, 3, 4, 5]),
+                ("a".to_string(), vec![2]),
+            ]
+        );
+    }
+
+    // ── append_apis ──────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn append_apis_folds_the_registry_into_codes_modules_and_names() {
+        let mut perms = vec![perm_draft("user:view"), perm_draft("role:view")];
+        let mut map = vec![
+            ("sys".to_string(), vec![0usize]),
+            ("sys2".to_string(), vec![1usize]),
+        ];
+        let state = state_of(vec![Step::Rows(vec![
+            row(api(11, "a", "GET", "/v1/users")),
+            // The same code again folds onto the first api.
+            row(api(15, "a", "GET", "/v1/users")),
+            row(api(12, "b", "POST", "/v1/roles")),
+            row(api(14, "c", "GET", "/v1/things")),
+        ])]);
+        append_apis(&state.db, &mut perms, &mut map).await.unwrap();
+        // The scan order is module, then path and operation descending:
+        // op15 lands before op11 on the existing view code.
+        assert_eq!(perms[0].api_ids, [15, 11]);
+        assert!(perms[1].api_ids.is_empty());
+        // The remaining codes become perms named after their code, hung
+        // on the module whose perms share their prefix — else the
+        // uncategorized module.
+        assert_eq!(
+            (perms[2].code.as_str(), perms[2].name.as_str()),
+            ("role:create", "RoleCreate")
+        );
+        assert_eq!(perms[2].api_ids, [12]);
+        assert!(perms[2].menu_ids.is_empty());
+        assert_eq!(perms[2].group_id, None);
+        assert_eq!(
+            (perms[3].code.as_str(), perms[3].name.as_str()),
+            ("thing:view", "ThingView")
+        );
+        assert_eq!(perms[3].api_ids, [14]);
+        assert_eq!(
+            map,
+            [
+                ("sys".to_string(), vec![0]),
+                ("sys2".to_string(), vec![1, 2]),
+                ("uncategorized".to_string(), vec![3]),
+            ]
+        );
+        // An empty registry leaves the drafts alone; a failing scan
+        // answers Internal.
+        let state = state_of(vec![Step::Rows(vec![])]);
+        append_apis(&state.db, &mut perms, &mut map).await.unwrap();
+        assert_eq!((perms.len(), map.len()), (4, 3));
+        let state = state_of(vec![Step::QErr]);
+        let err = append_apis(&state.db, &mut perms, &mut map)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── sync_permissions ─────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn sync_runs_the_full_merge_pipeline_in_order() {
+        let state = state_of(merge_steps());
+        sync_permissions(&state.db, Some(7)).await.unwrap();
+        let stmts = statements(&state.db);
+        let log: Vec<&str> = stmts.iter().map(|(sql, _)| sql.as_str()).collect();
+        let shape = [
+            r#"FROM "sys_menus""#,
+            r#"FROM "sys_apis""#,
+            r#"DELETE FROM "sys_permission_groups""#,
+            r#"INSERT INTO "sys_permission_groups""#,
+            r#"FROM "sys_permissions""#,
+            r#"UPDATE "sys_permissions""#,
+            r#"DELETE FROM "sys_permission_apis""#,
+            r#"INSERT INTO "sys_permission_apis""#,
+            r#"DELETE FROM "sys_permission_menus""#,
+            r#"INSERT INTO "sys_permission_menus""#,
+            r#"UPDATE "sys_permissions""#,
+            r#"DELETE FROM "sys_permission_apis""#,
+            r#"INSERT INTO "sys_permission_apis""#,
+            r#"DELETE FROM "sys_permission_menus""#,
+            r#"INSERT INTO "sys_permission_menus""#,
+            r#"INSERT INTO "sys_permissions""#,
+            r#"INSERT INTO "sys_permission_menus""#,
+            r#"INSERT INTO "sys_permission_apis""#,
+            r#"INSERT INTO "sys_permission_apis""#,
+            "BEGIN",
+            r#"DELETE FROM "sys_permissions""#,
+            r#"DELETE FROM "sys_permission_apis""#,
+            r#"DELETE FROM "sys_permission_menus""#,
+            r#"DELETE FROM "sys_role_permissions""#,
+            "COMMIT",
+        ];
+        assert_eq!(log.len(), shape.len(), "{log:?}");
+        for (i, needle) in shape.iter().enumerate() {
+            assert!(log[i].contains(needle), "statement {i}: {}", log[i]);
+        }
+        // The two bulk inserts read their ids back.
+        assert!(log[3].contains("RETURNING"), "{}", log[3]);
+        assert!(log[15].contains("RETURNING"), "{}", log[15]);
+
+        let values: Vec<Vec<sea_orm::Value>> = stmts.iter().map(|(_, v)| v.clone()).collect();
+        // The group truncate spares the sys module.
+        assert_eq!(strings_of(&values[2]), ["sys"]);
+        // The rebuilt groups: the uncategorized head, then the catalog,
+        // each ON, sorted by position, created by the operator.
+        let groups = strings_of(&values[3]);
+        for want in ["未分类", "uncategorized", "System", "system", "ON"] {
+            assert!(
+                groups.contains(&want.to_string()),
+                "{groups:?} lacks {want}"
+            );
+        }
+        assert_eq!(ints_of(&values[3]), [7, 1, 7, 2]);
+        // The update leg keeps the stored ids and moves the rows onto
+        // the rebuilt groups.
+        assert_eq!(ints_of(&values[5]), [101, 51]);
+        assert!(strings_of(&values[5]).contains(&"User".to_string()));
+        assert_eq!(ints_of(&values[10]), [101, 50]);
+        assert!(strings_of(&values[10]).contains(&"Role".to_string()));
+        // The update leg replaces the bindings whole: clear, then the
+        // derived set.
+        assert_eq!(ints_of(&values[6]), [51]);
+        assert_eq!(ints_of(&values[7]), [0, 51, 11]);
+        assert_eq!(ints_of(&values[8]), [51]);
+        assert_eq!(ints_of(&values[9]), [0, 51, 2]);
+        assert_eq!(ints_of(&values[11]), [50]);
+        assert_eq!(ints_of(&values[12]), [0, 50, 13]);
+        assert_eq!(ints_of(&values[13]), [50]);
+        assert_eq!(ints_of(&values[14]), [0, 50, 1]);
+        // The insert leg: the catalog permission and the two api-derived
+        // codes, ON, tenant 0, grouped by module, created by the operator.
+        let inserted = strings_of(&values[15]);
+        for want in [
+            "System",
+            "system:dir",
+            "UserCreate",
+            "user:create",
+            "OtherThingView",
+            "other-thing:view",
+        ] {
+            assert!(
+                inserted.contains(&want.to_string()),
+                "{inserted:?} lacks {want}"
+            );
+        }
+        assert_eq!(inserted.iter().filter(|s| *s == "ON").count(), 3);
+        assert_eq!(ints_of(&values[15]), [7, 0, 101, 7, 0, 101, 7, 0, 100]);
+        // …then their bindings: the menu-derived one binds its menu, the
+        // api-derived ones their api.
+        assert_eq!(ints_of(&values[16]), [0, 200, 3]);
+        assert_eq!(ints_of(&values[17]), [0, 201, 12]);
+        assert_eq!(ints_of(&values[18]), [0, 202, 14]);
+        // The stale code goes with every derived binding and grant.
+        for i in 20..=23 {
+            assert_eq!(ints_of(&values[i]), [99], "statement {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_derives_codes_groups_and_bindings_from_the_menu_shapes() {
+        let state = state_of(shape_steps());
+        // An operator-less run records no creator.
+        sync_permissions(&state.db, None).await.unwrap();
+        let stmts = statements(&state.db);
+        let log: Vec<&str> = stmts.iter().map(|(sql, _)| sql.as_str()).collect();
+        assert_eq!(log.len(), 13, "{log:?}");
+        let shape = [
+            r#"FROM "sys_menus""#,
+            r#"FROM "sys_apis""#,
+            r#"DELETE FROM "sys_permission_groups""#,
+            r#"INSERT INTO "sys_permission_groups""#,
+            r#"FROM "sys_permissions""#,
+            r#"INSERT INTO "sys_permissions""#,
+            r#"INSERT INTO "sys_permission_menus""#,
+            r#"INSERT INTO "sys_permission_menus""#,
+            r#"INSERT INTO "sys_permission_menus""#,
+            r#"INSERT INTO "sys_permission_menus""#,
+            r#"INSERT INTO "sys_permission_menus""#,
+            r#"INSERT INTO "sys_permission_menus""#,
+            r#"INSERT INTO "sys_permission_apis""#,
+        ];
+        for (i, needle) in shape.iter().enumerate() {
+            assert!(log[i].contains(needle), "statement {i}: {}", log[i]);
+        }
+        let values: Vec<Vec<sea_orm::Value>> = stmts.iter().map(|(_, v)| v.clone()).collect();
+        // The groups: the uncategorized head, then each catalog in menu
+        // order — the slash-less catalog lands in the default module. No
+        // creator is recorded for an operator-less run.
+        let groups = strings_of(&values[3]);
+        for want in [
+            "未分类",
+            "uncategorized",
+            "Tools",
+            "biz",
+            "Settings",
+            "settings",
+        ] {
+            assert!(
+                groups.contains(&want.to_string()),
+                "{groups:?} lacks {want}"
+            );
+        }
+        assert_eq!(ints_of(&values[3]), [1, 2, 3]);
+        // The path-less menu yields nothing; the BUTTON takes its keyword
+        // action; the unknown type yields the bare base; the api code
+        // takes its PascalCase name. A child groups under its catalog only
+        // when the module (the second path segment) is the catalog's own.
+        let inserted = strings_of(&values[5]);
+        for want in [
+            "Tools",
+            "tool:dir",
+            "Settings",
+            "setting:dir",
+            "Users",
+            "user",
+            "新增",
+            "user:create",
+            "Profile",
+            "profile:view",
+            "Jobs",
+            "job:view",
+            "UserView",
+            "user:view",
+        ] {
+            assert!(
+                inserted.contains(&want.to_string()),
+                "{inserted:?} lacks {want}"
+            );
+        }
+        assert_eq!(inserted.iter().filter(|s| *s == "ON").count(), 7);
+        assert_eq!(ints_of(&values[5]), [0, 101, 0, 102, 0, 0, 0, 102, 0, 0]);
+        // Every insert-leg permission binds its own derivation.
+        assert_eq!(ints_of(&values[6]), [0, 200, 10]);
+        assert_eq!(ints_of(&values[7]), [0, 201, 8]);
+        assert_eq!(ints_of(&values[8]), [0, 202, 7]);
+        assert_eq!(ints_of(&values[9]), [0, 203, 6]);
+        assert_eq!(ints_of(&values[10]), [0, 204, 9]);
+        assert_eq!(ints_of(&values[11]), [0, 205, 11]);
+        assert_eq!(ints_of(&values[12]), [0, 206, 11]);
+    }
+
+    #[tokio::test]
+    async fn sync_with_every_stored_code_merged_skips_the_cascade() {
+        // The baseline holds exactly the two view codes: both update in
+        // place, nothing is stale, and the cascade delete never runs.
+        let mut steps = merge_steps();
+        steps.truncate(19);
+        steps[4] = Step::Rows(vec![row(perm(50, "role:view")), row(perm(51, "user:view"))]);
+        let state = state_of(steps);
+        sync_permissions(&state.db, Some(7)).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 19, "{log:?}");
+        assert!(log[18].starts_with(r#"INSERT INTO "sys_permission_apis""#));
+        assert!(!log.iter().any(|s| s.contains("sys_role_permissions")));
+    }
+
+    #[tokio::test]
+    async fn sync_without_any_derivable_permission_refuses_after_the_group_rebuild() {
+        // No enabled menu or api: the uncategorized head still rebuilds
+        // the groups, then the empty derivation is a bad request.
+        let state = state_of(vec![
+            Step::Rows(vec![]),
+            Step::Rows(vec![]),
+            Step::Exec,
+            Step::Rows(vec![row(group(1, "未分类", "uncategorized"))]),
+        ]);
+        let err = sync_permissions(&state.db, Some(7)).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "invalid parameter")
+        );
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 4, "{log:?}");
+        assert!(log[2].starts_with(r#"DELETE FROM "sys_permission_groups""#));
+        assert!(log[3].starts_with(r#"INSERT INTO "sys_permission_groups""#));
+    }
+
+    #[tokio::test]
+    async fn sync_propagates_every_statement_failure_as_internal() {
+        // (the failing statement of the full merge, how it fails).
+        let cases = vec![
+            (0, Step::QErr),         // the menu scan
+            (1, Step::QErr),         // the api scan
+            (2, Step::EErr),         // the group truncate
+            (3, Step::QErr),         // the group rebuild
+            (4, Step::QErr),         // the baseline
+            (5, Step::QErr),         // UpdateForSync
+            (5, Step::Rows(vec![])), // the update answering no row
+            (6, Step::EErr),         // the api bindings not cleared
+            (7, Step::QErr),         // the api binding insert
+            (8, Step::EErr),         // the menu bindings not cleared
+            (9, Step::QErr),         // the menu binding insert
+            (10, Step::QErr),        // the second UpdateForSync
+            (15, Step::QErr),        // the bulk insert
+            (16, Step::QErr),        // the insert-leg menu binding
+            (17, Step::QErr),        // the insert-leg api binding
+            (18, Step::QErr),        // the insert-leg api binding
+            (19, Step::EErr),        // the cascade: the rows
+            (20, Step::EErr),        // …the api bindings
+            (21, Step::EErr),        // …the menu bindings
+            (22, Step::EErr),        // …the role grants
+        ];
+        for (at, failure) in cases {
+            let mut steps = merge_steps();
+            steps[at] = failure;
+            let state = state_of(steps);
+            let err = sync_permissions(&state.db, Some(7)).await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::Internal, "statement {at}");
+            // The pipeline stops at the failing statement (cascade wraps in BEGIN/ROLLBACK).
+            let expected = if at >= 19 { at + 3 } else { at + 1 };
+            assert_eq!(sql_log(&state.db).len(), expected, "statement {at}");
+        }
+    }
+
+    // ── ComposeMenuPaths ─────────────────────────────────────────────
+
+    #[test]
+    fn compute_menu_path_answers_empty_for_an_unknown_id_and_reads_the_memo() {
+        let lookup = HashMap::from([(1, (0, "root".to_string()))]);
+        let mut memo = HashMap::new();
+        let mut seen = HashSet::new();
+        // An id off the lookup composes to nothing, and remembers so.
+        assert_eq!(compute_menu_path(9, &lookup, &mut memo, &mut seen), "");
+        assert_eq!(memo.get(&9).map(String::as_str), Some(""));
+        // The memo answers before the lookup is consulted.
+        memo.insert(1, "cached".to_string());
+        assert_eq!(
+            compute_menu_path(1, &lookup, &mut memo, &mut seen),
+            "cached"
+        );
+        assert!(seen.is_empty());
+    }
+
+    // ── ConvertCode ──────────────────────────────────────────────────
+
+    #[test]
+    fn convert_menu_code_skips_blank_segments_and_suffixes_only_known_types() {
+        // Blank segments never enter the code; segments trim.
+        assert_eq!(
+            convert_menu_code("/a//b", "", "MENU").as_deref(),
+            Some("b:view")
+        );
+        assert_eq!(
+            convert_menu_code("/a/ b /c", "", "MENU").as_deref(),
+            Some("b:c:view")
+        );
+        // An unknown menu type yields the bare base (no action suffix).
+        assert_eq!(convert_menu_code("/x/y", "", "WEIRD").as_deref(), Some("y"));
+        // A path whose segments all drop leaves the bare action.
+        assert_eq!(
+            convert_menu_code("/users/:id", "", "CATALOG").as_deref(),
+            Some(":dir")
+        );
+    }
+
+    // ── buttonAction / matchAnyKeyword / tokenize ────────────────────
+
+    #[test]
+    fn button_action_falls_back_to_act_and_orders_the_keyword_families() {
+        // A titled button with no keyword is the generic action.
+        assert_eq!(button_action("Search"), "act");
+        assert_eq!(button_action("Search User"), "act");
+        // The families are consulted add → edit → delete → import →
+        // export; the first hit wins.
+        assert_eq!(button_action("Add Edit"), "create");
+        assert_eq!(button_action("Edit Delete"), "edit");
+        assert_eq!(button_action("Delete Export"), "delete");
+        assert_eq!(button_action("Import Export"), "import");
+        assert_eq!(button_action("ExportImport"), "import");
+        // The English keywords match as token prefixes.
+        assert_eq!(button_action("Create Copy"), "create");
+        assert_eq!(button_action("Update Profile"), "edit");
+        assert_eq!(button_action("Remove Item"), "delete");
+        assert_eq!(button_action("Download Report"), "export");
+        assert_eq!(button_action("Upload CSV"), "act");
+    }
+
+    #[test]
+    fn match_any_keyword_matches_tokens_by_equality_or_prefix_then_substring() {
+        assert!(match_any_keyword("user-export", &["export"]));
+        assert!(match_any_keyword("exporting", &["export"]));
+        // No token matches: the substring fallback decides.
+        assert!(match_any_keyword("一键导出", &["导出"]));
+        assert!(!match_any_keyword("nothing here", &["export"]));
+        assert!(!match_any_keyword("export", &[]));
+        assert!(!match_any_keyword("", &["export"]));
+        // The tokens fold case; the substring fallback does not.
+        assert!(match_any_keyword("CSV", &["csv"]));
+    }
+
+    #[test]
+    fn tokenize_splits_on_non_alphanumerics_and_lowercases() {
+        assert_eq!(tokenize("Hello, World! 42"), ["hello", "world", "42"]);
+        assert_eq!(tokenize("新增"), ["新增"]);
+        assert_eq!(tokenize("a--b__c"), ["a", "b", "c"]);
+        assert_eq!(tokenize("x-"), ["x"]);
+        assert_eq!(tokenize("..."), Vec::<String>::new());
+        assert_eq!(tokenize(""), Vec::<String>::new());
+    }
+
+    // ── MenuPathToModuleName ─────────────────────────────────────────
+
+    #[test]
+    fn menu_path_to_module_name_trims_the_segment() {
+        assert_eq!(menu_path_to_module_name(" / admin /x"), "admin");
+    }
+
+    // ── ApiPermissionConverter ───────────────────────────────────────
+
+    #[test]
+    fn api_path_to_resource_takes_the_first_segment_singularized() {
+        let cases = [
+            ("empty", "", ""),
+            ("whitespace only", "   ", ""),
+            ("slash only", "/", ""),
+            ("only a param", "/v1/{id}", ""),
+            ("users", "/v1/users", "user"),
+            ("users with param", "/v1/users/{id}", "user"),
+            ("nested", "/api/v1/admin/settings", "admin"),
+            ("hyphen", "/v1/user-groups", "user-group"),
+            ("colon", "/admin/v1/tasks:type-names", "task"),
+            ("version mid path stays", "/admin/v1/x", "x"),
+        ];
+        for (name, input, want) in cases {
+            assert_eq!(api_path_to_resource(input), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn strip_version_prefix_handles_the_edge_shapes() {
+        let cases = [
+            ("whitespace", "   ", ""),
+            ("uppercase version", "/V1/users", "users"),
+            (
+                "version at index two stays",
+                "/admin/x/v1/y",
+                "admin/x/v1/y",
+            ),
+            ("mid-path api dropped", "/v1/api/x", "x"),
+            ("double api", "/api/api/v1/x", "x"),
+            ("minor version uppercase", "/api/V2.1/x", "x"),
+            ("version-like word stays", "/videos/x", "videos/x"),
+            ("no leading slash", "admin/settings", "admin/settings"),
+            ("trailing api dropped", "/v1/api", ""),
+            ("api alone", "/api", ""),
+        ];
+        for (name, input, want) in cases {
+            assert_eq!(strip_version_prefix(input), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn is_version_segment_rejects_malformed_versions() {
+        assert!(is_version_segment("v0"));
+        assert!(is_version_segment("v0.0"));
+        assert!(is_version_segment("V1.9"));
+        assert!(!is_version_segment("v1."));
+        assert!(!is_version_segment("v.1"));
+        assert!(!is_version_segment("vv1"));
+        assert!(!is_version_segment("v1a"));
+        assert!(!is_version_segment("v-1"));
+    }
+
+    #[test]
+    fn is_param_segment_rejects_nested_braces_and_short_segments() {
+        assert!(!is_param_segment("{"));
+        assert!(!is_param_segment("{a{b}"));
+        assert!(!is_param_segment("{a}b}"));
+        assert!(is_param_segment("{a-b_c.d}"));
+        assert!(is_param_segment("{ a }"));
+    }
+
+    #[test]
+    fn remove_path_params_keeps_non_param_braced_segments() {
+        let cases = [
+            ("whitespace", "   ", ""),
+            ("param with inner spaces", "/users/{a b}/x", "users/x"),
+            (
+                "nested braces are not a param",
+                "/users/{a}{b}/x",
+                "users/{a}{b}/x",
+            ),
+            ("unbalanced brace stays", "/users/{id", "users/{id"),
+        ];
+        for (name, input, want) in cases {
+            assert_eq!(remove_path_params(input), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn singularize_segments_passes_through_blank_and_separator_only_input() {
+        assert_eq!(singularize_segments("   "), "   ");
+        assert_eq!(singularize_segments("::"), "::");
+        assert_eq!(singularize_segments("-"), "-");
+    }
+
+    #[test]
+    fn flush_token_singularizes_a_pending_token_or_does_nothing() {
+        let (mut token, mut out) = ("users".to_string(), String::new());
+        flush_token(&mut token, &mut out);
+        assert_eq!((token.as_str(), out.as_str()), ("", "user"));
+        let (mut token, mut out) = (String::new(), "x".to_string());
+        flush_token(&mut token, &mut out);
+        assert_eq!((token.as_str(), out.as_str()), ("", "x"));
+    }
+
+    // ── stringcase.ToPascalCase ──────────────────────────────────────
+
+    #[test]
+    fn split_words_keeps_alphanumeric_runs_whole() {
+        assert_eq!(split_words("a1b c2d"), ["a", "1", "b", "c", "2", "d"]);
+        assert_eq!(split_words("你好 world"), ["你好", "world"]);
+    }
+
+    #[test]
+    fn split_camel_word_reads_digit_runs_and_acronyms() {
+        assert_eq!(split_camel_word("42abc"), ["42", "abc"]);
+        assert_eq!(split_camel_word("user42x"), ["user", "42", "x"]);
+        assert_eq!(
+            split_camel_word("XMLHttpRequest"),
+            ["XML", "Http", "Request"]
+        );
+        assert_eq!(split_camel_word("A"), ["A"]);
+        assert_eq!(split_camel_word("HTTP"), ["HTTP"]);
+        assert_eq!(split_camel_word("v2beta"), ["v", "2", "beta"]);
+        assert_eq!(split_camel_word(""), Vec::<String>::new());
+        // The reader keys off the second rune: a lowercase rune followed
+        // by an uppercase run reads as one word (the reference's
+        // readWord verbatim).
+        assert_eq!(split_camel_word("aB"), ["aB"]);
+    }
+
+    #[test]
+    fn pascal_case_trims_and_titles_the_digit_words() {
+        assert_eq!(pascal_case("  hello world  "), "HelloWorld");
+        assert_eq!(pascal_case("__"), "");
+        assert_eq!(pascal_case("a1b c2d"), "A1BC2D");
+    }
+
+    // ── inflection.Singular ─────────────────────────────────────────
+
+    #[test]
+    fn title_word_uppercases_the_first_char_only() {
+        assert_eq!(title_word(""), "");
+        assert_eq!(title_word("abc"), "Abc");
+        assert_eq!(title_word("mEn"), "MEn");
+        assert_eq!(title_word("élan"), "Élan");
+    }
+
+    #[test]
+    fn alt_match_len_matches_literals_char_sets_and_negated_sets_per_case_mode() {
+        use CaseMode::{Exact, Fold, Upper};
+        // A position off a char boundary never matches.
+        assert_eq!(alt_match_len("é", 1, &Alt::Lit("x"), Exact), None);
+        // Literals: the upper variant matches the uppercased literal
+        // only, exact is verbatim, fold ignores case.
+        assert_eq!(
+            alt_match_len("Statuses", 0, &Alt::Lit("status"), Upper),
+            None
+        );
+        assert_eq!(
+            alt_match_len("Statuses", 0, &Alt::Lit("status"), Exact),
+            None
+        );
+        assert_eq!(
+            alt_match_len("Statuses", 0, &Alt::Lit("status"), Fold),
+            Some(6)
+        );
+        assert_eq!(
+            alt_match_len("STATUS", 0, &Alt::Lit("status"), Upper),
+            Some(6)
+        );
+        // A character set takes one char from the set (the upper mode
+        // consults the uppercased set).
+        assert_eq!(alt_match_len("t", 0, &Alt::CharsAny("ti"), Upper), None);
+        assert_eq!(alt_match_len("T", 0, &Alt::CharsAny("ti"), Upper), Some(1));
+        assert_eq!(alt_match_len("t", 0, &Alt::CharsAny("ti"), Exact), Some(1));
+        assert_eq!(alt_match_len("T", 0, &Alt::CharsAny("ti"), Exact), None);
+        assert_eq!(alt_match_len("T", 0, &Alt::CharsAny("ti"), Fold), Some(1));
+        // An exhausted word has no character to offer.
+        assert_eq!(alt_match_len("", 0, &Alt::CharsAny("ti"), Exact), None);
+        // A negated set takes one char outside the set.
+        assert_eq!(alt_match_len("f", 0, &Alt::CharsNot("f"), Exact), None);
+        assert_eq!(alt_match_len("g", 0, &Alt::CharsNot("f"), Exact), Some(1));
+        assert_eq!(alt_match_len("F", 0, &Alt::CharsNot("f"), Exact), Some(1));
+        assert_eq!(alt_match_len("F", 0, &Alt::CharsNot("f"), Fold), None);
+        assert_eq!(alt_match_len("F", 0, &Alt::CharsNot("f"), Upper), None);
+        assert_eq!(alt_match_len("G", 0, &Alt::CharsNot("f"), Upper), Some(1));
+    }
+
+    #[test]
+    fn match_lit_reads_the_empty_literal_and_the_case_modes() {
+        use CaseMode::{Exact, Fold, Upper};
+        assert_eq!(match_lit("abc", 0, "", Exact), Some(0));
+        assert_eq!(match_lit("é", 1, "a", Exact), None);
+        assert_eq!(match_lit("ABC", 0, "abc", Exact), None);
+        assert_eq!(match_lit("ABC", 0, "abc", Upper), Some(3));
+        assert_eq!(match_lit("AbC", 0, "abc", Fold), Some(3));
+        assert_eq!(match_lit("AbC", 0, "abc", Upper), None);
+        assert_eq!(match_lit("abc", 1, "bc", Exact), Some(2));
+        assert_eq!(match_lit("abc", 0, "abcd", Exact), None);
+    }
+
+    #[test]
+    fn rule_try_scans_for_the_group_then_the_literals() {
+        use CaseMode::{Exact, Upper};
+        let rules = regular_rules();
+        let rule = |name: &str| {
+            rules
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, r)| r)
+                .unwrap()
+        };
+        // (database)s$ → database; the scan finds the group mid-word,
+        // the end anchor holds.
+        assert_eq!(
+            rule_try("databases", Exact, rule("db")).as_deref(),
+            Some("database")
+        );
+        assert_eq!(
+            rule_try("mydatabases", Exact, rule("db")).as_deref(),
+            Some("mydatabase")
+        );
+        assert_eq!(rule_try("databasex", Exact, rule("db")), None);
+        // (alias|status)(es)?$ with the optional group present or absent.
+        assert_eq!(
+            rule_try("aliases", Exact, rule("alias")).as_deref(),
+            Some("alias")
+        );
+        assert_eq!(
+            rule_try("alias", Exact, rule("alias")).as_deref(),
+            Some("alias")
+        );
+        assert_eq!(
+            rule_try("status", Exact, rule("alias")).as_deref(),
+            Some("status")
+        );
+        assert_eq!(
+            rule_try("ALIASES", Upper, rule("alias")).as_deref(),
+            Some("ALIAS")
+        );
+        // A required second group must be there.
+        assert_eq!(
+            rule_try("octopi", Exact, rule("octop")).as_deref(),
+            Some("octopus")
+        );
+        assert_eq!(rule_try("octop", Exact, rule("octop")), None);
+        // The anchored (m|l)ice rule reads from the start only.
+        assert_eq!(
+            rule_try("mice", Exact, rule("mlouse")).as_deref(),
+            Some("mouse")
+        );
+        assert_eq!(rule_try("helmice", Exact, rule("mlouse")), None);
+        // A scan across a multibyte char skips the off-boundary starts.
+        assert_eq!(rule_try("数据库", Exact, rule("s")), None);
+    }
+
+    #[test]
+    fn the_special_rules_match_their_whole_word_shapes_per_case_mode() {
+        use CaseMode::{Exact, Fold, Upper};
+        // ^(ox)en — a prefix replacement.
+        assert_eq!(rule_oxen("ox", Exact), None);
+        assert_eq!(rule_oxen("oxen", Exact).as_deref(), Some("ox"));
+        assert_eq!(rule_oxen("oxenman", Exact).as_deref(), Some("oxman"));
+        assert_eq!(rule_oxen("OXEN", Upper).as_deref(), Some("OX"));
+        assert_eq!(rule_oxen("Oxen", Fold).as_deref(), Some("Ox"));
+        assert_eq!(rule_oxen("oxen", Upper), None);
+        assert_eq!(rule_oxen("axen", Exact), None);
+        // ^(a)x[ie]s$ — whole-word only.
+        assert_eq!(rule_axis("axes", Exact).as_deref(), Some("axis"));
+        assert_eq!(rule_axis("axIs", Exact), None);
+        assert_eq!(rule_axis("AxIs", Fold).as_deref(), Some("Axis"));
+        assert_eq!(rule_axis("AXES", Upper).as_deref(), Some("AXIS"));
+        assert_eq!(rule_axis("axess", Exact), None);
+        assert_eq!(rule_axis("oxes", Exact), None);
+        // ([^aeiouy]|qu)ies$ — the qu branch first, then the consonant.
+        assert_eq!(
+            rule_not_vowel_qu_ies("quies", Exact).as_deref(),
+            Some("quy")
+        );
+        assert_eq!(
+            rule_not_vowel_qu_ies("soliloquies", Exact).as_deref(),
+            Some("soliloquy")
+        );
+        assert_eq!(rule_not_vowel_qu_ies("QUies", Fold).as_deref(), Some("QUy"));
+        assert_eq!(
+            rule_not_vowel_qu_ies("QUERIES", Upper).as_deref(),
+            Some("QUERY")
+        );
+        assert_eq!(
+            rule_not_vowel_qu_ies("flies", Exact).as_deref(),
+            Some("fly")
+        );
+        assert_eq!(
+            rule_not_vowel_qu_ies("FLIES", Upper).as_deref(),
+            Some("FLY")
+        );
+        assert_eq!(rule_not_vowel_qu_ies("Flies", Upper), None);
+        // A vowel is excluded; too short; no -ies tail.
+        assert_eq!(rule_not_vowel_qu_ies("aies", Exact), None);
+        assert_eq!(rule_not_vowel_qu_ies("ies", Exact), None);
+        assert_eq!(rule_not_vowel_qu_ies("quie", Exact), None);
+    }
+
+    #[test]
+    fn singular_word_walks_the_special_rules_and_the_case_variants() {
+        let cases = [
+            // The qu-ies and consonant-ies rules.
+            ("queries", "query"),
+            ("soliloquies", "soliloquy"),
+            ("flies", "fly"),
+            ("Flies", "Fly"),
+            ("FLIES", "FLY"),
+            // ^(ox)en and ^(a)x[ie]s in every case variant.
+            ("OXEN", "OX"),
+            ("Oxen", "Ox"),
+            ("AXES", "AXIS"),
+            ("AxIs", "Axis"),
+            // The required / optional second groups.
+            ("octopus", "octopus"),
+            ("octopi", "octopus"),
+            ("viri", "virus"),
+            ("octop", "octop"),
+            ("crises", "crisis"),
+            ("testes", "testis"),
+            ("diagnoses", "diagnosis"),
+            ("aliases", "alias"),
+            ("bus", "bus"),
+            ("buses", "bus"),
+            // The anchored and set-based rules.
+            ("mice", "mouse"),
+            ("lice", "louse"),
+            ("shoes", "shoe"),
+            ("oes", "o"),
+            ("boxes", "box"),
+            ("churches", "church"),
+            ("scarves", "scarf"),
+            ("wolves", "wolf"),
+            ("hives", "hive"),
+            ("tives", "tive"),
+            ("media", "medium"),
+            ("TIA", "TIUM"),
+            ("tA", "tum"),
+            ("aVes", "afe"),
+            ("MoviES", "Movie"),
+            ("NEWS", "NEWS"),
+            // The uppercase / title-case irregular variants.
+            ("MEN", "MAN"),
+            ("Sexes", "Sex"),
+            ("MOVES", "MOVE"),
+            ("supermen", "superman"),
+            // Multibyte input: a trailing s still drops.
+            ("用户s", "用户"),
+        ];
+        for (word, want) in cases {
+            assert_eq!(singular_word(word), want, "{word}");
+        }
     }
 }

@@ -596,3 +596,447 @@ mod tests {
         assert!(p.created_at.is_none());
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use contentv1::content_model_service_server::ContentModelService as _;
+    use contentv1::delete_content_model_request::QueryBy;
+    use contentv1::{
+        CreateContentModelRequest, DeleteContentModelRequest, GetContentModelRequest,
+        UpdateContentModelRequest,
+    };
+    use proto::proto::pagination::PagingRequest;
+    use store::entities::{
+        content_model_translations, content_models, field_definition_translations,
+        field_definitions,
+    };
+
+    fn svc_of(state: &Arc<AppState>) -> ContentModelService {
+        ContentModelService {
+            state: Arc::clone(state),
+        }
+    }
+
+    fn model_row(id: i64) -> content_models::Model {
+        content_models::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            sort_order: Some(1),
+            tenant_id: Some(2),
+            name: Some("文章".into()),
+            code: Some("post".into()),
+            description: None,
+        }
+    }
+
+    fn field_row(id: i64, model_id: i64) -> field_definitions::Model {
+        field_definitions::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            sort_order: Some(0),
+            tenant_id: None,
+            content_model_id: Some(model_id),
+            name: Some("title".into()),
+            r#type: Some("FIELD_TYPE_TEXT".into()),
+            label: None,
+            description: None,
+            placeholder: None,
+            is_required: None,
+            validation_regex: None,
+            options: None,
+            relation_config: None,
+        }
+    }
+
+    fn fdt_row(id: i64, field_id: i64) -> field_definition_translations::Model {
+        field_definition_translations::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            field_definition_id: Some(field_id),
+            language_code: Some("zh-CN".into()),
+            label: Some("标题".into()),
+            description: None,
+            placeholder: None,
+        }
+    }
+
+    fn cmt_row(id: i64, model_id: i64) -> content_model_translations::Model {
+        content_model_translations::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            content_model_id: Some(model_id),
+            language_code: Some("zh-CN".into()),
+            name: Some("文章".into()),
+            description: None,
+        }
+    }
+
+    /// One named TEXT field with a zh-CN label, plus a zh-CN model translation.
+    fn model_data() -> contentv1::ContentModel {
+        contentv1::ContentModel {
+            name: Some("文章".into()),
+            code: Some("post".into()),
+            fields: vec![contentv1::FieldDefinition {
+                name: Some("title".into()),
+                r#type: Some(contentv1::field_definition::Type::FieldTypeText as i32),
+                translations: vec![contentv1::FieldDefinitionTranslation {
+                    language_code: Some("zh-CN".into()),
+                    label: Some("标题".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            translations: vec![contentv1::ContentModelTranslation {
+                language_code: Some("zh-CN".into()),
+                name: Some("文章".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn list_and_count_read_the_models() {
+        let state = Script::new().q([count_row(1)]).q([model_row(7)]).state();
+        let svc = svc_of(&state);
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        assert_eq!(resp.items[0].id, Some(7));
+        assert_eq!(resp.items[0].name.as_deref(), Some("文章"));
+
+        let svc = svc_of(&Script::new().q([count_row(4)]).state());
+        let resp = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.count, 4);
+        // The page query failing answers Internal.
+        let svc = svc_of(&Script::new().q_err(db_err()).state());
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_requires_the_id_and_resolves_the_row() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .get(Request::new(GetContentModelRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+        let got = svc_of(&Script::new().q([model_row(7)]).state())
+            .get(Request::new(GetContentModelRequest {
+                query_by: Some(contentv1::get_content_model_request::QueryBy::Id(7)),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(7));
+        let err = svc_of(&Script::new().none().state())
+            .get(Request::new(GetContentModelRequest {
+                query_by: Some(contentv1::get_content_model_request::QueryBy::Id(7)),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "content models not found")
+        );
+    }
+
+    #[tokio::test]
+    async fn create_writes_the_model_then_fields_and_translations() {
+        // The guard.
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create(Request::new(CreateContentModelRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+        // A field without a name aborts the create inside the transaction.
+        let svc = svc_of(&Script::new().q([model_row(7)]).state());
+        let err = svc
+            .create(Request::new(CreateContentModelRequest {
+                data: Some(contentv1::ContentModel {
+                    fields: vec![contentv1::FieldDefinition {
+                        name: Some("".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "field definition name is required");
+
+        // The happy path: model insert + field insert + its translation
+        // insert + model translation insert, then commit.
+        let state = Script::new()
+            .q([model_row(7)])
+            .q([field_row(1, 7)])
+            .q([fdt_row(11, 1)])
+            .q([cmt_row(21, 7)])
+            .state();
+        let svc = svc_of(&state);
+        let created = svc
+            .create(Request::new(CreateContentModelRequest {
+                data: Some(model_data()),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(created.id, Some(7));
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 6); // BEGIN + 4 inserts + COMMIT
+        assert!(log[0] == "BEGIN", "{}", log[0]);
+        assert!(
+            log[1].starts_with("INSERT INTO \"content_models\""),
+            "{}",
+            log[1]
+        );
+        assert!(
+            log[2].starts_with("INSERT INTO \"field_definitions\""),
+            "{}",
+            log[2]
+        );
+        assert!(
+            log[3].starts_with("INSERT INTO \"field_definition_translations\""),
+            "{}",
+            log[3]
+        );
+        assert!(
+            log[4].starts_with("INSERT INTO \"content_model_translations\""),
+            "{}",
+            log[4]
+        );
+        assert!(log[5] == "COMMIT", "{}", log[5]);
+        // A failing write surfaces as Internal.
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create(Request::new(CreateContentModelRequest {
+                data: Some(model_data()),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn update_replaces_the_fields_and_translations_wholesale() {
+        // The guard.
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .update(Request::new(UpdateContentModelRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        // find + update, the old cascade (ids → field translations →
+        // fields), the replacement field insert, the model-translations
+        // wipe — the empty replacement list inserts nothing.
+        let state = Script::new()
+            .q([model_row(7)])
+            .q([model_row(7)])
+            .q([field_row(1, 7), field_row(2, 7)])
+            .exec(2)
+            .exec(2)
+            .q([field_row(3, 7)])
+            .exec(1)
+            .state();
+        let svc = svc_of(&state);
+        let updated = svc
+            .update(Request::new(UpdateContentModelRequest {
+                id: 7,
+                data: Some(contentv1::ContentModel {
+                    name: Some("新名".into()),
+                    fields: vec![contentv1::FieldDefinition {
+                        name: Some("title".into()),
+                        ..Default::default()
+                    }],
+                    translations: Vec::new(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(updated.name.as_deref(), Some("文章")); // the RETURNING row
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 9); // BEGIN + 7 statements + COMMIT
+        assert!(
+            log[2].starts_with("UPDATE \"content_models\""),
+            "{}",
+            log[2]
+        );
+        assert!(
+            log[4].starts_with("DELETE FROM \"field_definition_translations\""),
+            "{}",
+            log[4]
+        );
+        assert!(
+            log[5].starts_with("DELETE FROM \"field_definitions\""),
+            "{}",
+            log[5]
+        );
+        assert!(
+            log[6].starts_with("INSERT INTO \"field_definitions\""),
+            "{}",
+            log[6]
+        );
+        assert!(
+            log[7].starts_with("DELETE FROM \"content_model_translations\""),
+            "{}",
+            log[7]
+        );
+        assert!(log[8] == "COMMIT", "{}", log[8]);
+    }
+
+    #[tokio::test]
+    async fn delete_cascades_then_removes_the_model() {
+        let state = Script::new()
+            .q([field_row(1, 7), field_row(2, 7)])
+            .exec(2)
+            .exec(2)
+            .exec(1)
+            .q([model_row(7)])
+            .exec(1)
+            .state();
+        let svc = svc_of(&state);
+        svc.delete(Request::new(DeleteContentModelRequest {
+            query_by: Some(QueryBy::Id(7)),
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 8); // BEGIN + 6 statements + COMMIT
+        assert!(
+            log[1].starts_with("SELECT"),
+            "{}",
+            log[1]
+        );
+        assert!(
+            log[2].starts_with("DELETE FROM \"field_definition_translations\""),
+            "{}",
+            log[2]
+        );
+        assert!(
+            log[3].starts_with("DELETE FROM \"field_definitions\""),
+            "{}",
+            log[3]
+        );
+        assert!(
+            log[4].starts_with("DELETE FROM \"content_model_translations\""),
+            "{}",
+            log[4]
+        );
+        assert!(
+            log[5].starts_with("SELECT"),
+            "{}",
+            log[5]
+        );
+        assert!(
+            log[6].starts_with("DELETE FROM \"content_models\""),
+            "{}",
+            log[6]
+        );
+        assert!(log[7] == "COMMIT", "{}", log[7]);
+
+        // The discriminator guard.
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .delete(Request::new(DeleteContentModelRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+        // A vanished model (the existence check before the delete) is
+        // not found.
+        let state = Script::new().none().exec(0).exec(0).none().state();
+        let err = svc_of(&state)
+            .delete(Request::new(DeleteContentModelRequest {
+                query_by: Some(QueryBy::Id(7)),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "content models not found")
+        );
+    }
+
+    #[tokio::test]
+    async fn list_field_definitions_requires_the_model_and_maps_the_rows() {
+        // The model id guard runs before any statement.
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .list_field_definitions(Request::new(
+                contentv1::ListFieldDefinitionsRequest::default(),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "invalid parameter");
+
+        let state = Script::new()
+            .q([field_row(1, 7)])
+            .q([fdt_row(11, 1)])
+            .state();
+        let svc = svc_of(&state);
+        let resp = svc
+            .list_field_definitions(Request::new(contentv1::ListFieldDefinitionsRequest {
+                content_model_id: 7,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        assert_eq!(resp.items[0].id, Some(1));
+        assert_eq!(
+            resp.items[0].r#type,
+            Some(contentv1::field_definition::Type::FieldTypeText as i32)
+        );
+        assert_eq!(resp.items[0].translations[0].label.as_deref(), Some("标题"));
+        // A failed translation read answers Internal.
+        let svc = svc_of(&Script::new().q([field_row(1, 7)]).q_err(db_err()).state());
+        let err = svc
+            .list_field_definitions(Request::new(contentv1::ListFieldDefinitionsRequest {
+                content_model_id: 7,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

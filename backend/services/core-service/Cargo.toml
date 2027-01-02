@@ -39,3 +39,9 @@ pbjson-types = { workspace = true }
 async-trait = { workspace = true }
 tokio-stream = "0.1"
 prost = { workspace = true }
+
+[dev-dependencies]
+# The in-process Redis double.
+testkit = { path = "../../crates/testkit" }
+# The scripted mock database of the in-process service tests.
+sea-orm = { workspace = true, features = ["mock"] }

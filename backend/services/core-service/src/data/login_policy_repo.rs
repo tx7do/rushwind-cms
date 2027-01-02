@@ -39,3 +39,82 @@ pub async fn delete_login_policies(db: &DatabaseConnection, id: i64) -> StatusRe
         .map_err(db_status)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+
+    fn lp(id: i64) -> sys_login_policies::Model {
+        sys_login_policies::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(0),
+            target_id: Some(7),
+            value: Some("1.2.3.4".into()),
+            reason: None,
+            r#type: Some("BLACKLIST".into()),
+            method: Some("IP".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn login_policies_by_id_hits_misses_and_fails() {
+        let state = Script::new().q([lp(1)]).state();
+        let got = login_policies_by_id(&state.db, 1).await.unwrap();
+        assert_eq!(got.id, 1);
+        assert_eq!(got.r#type.as_deref(), Some("BLACKLIST"));
+
+        let state = Script::new().none().state();
+        let err = login_policies_by_id(&state.db, 9).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "login policies not found")
+        );
+        let err = login_policies_by_id(&state_bare().db, 1).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_and_update_ride_the_returning_queue() {
+        let state = Script::new().q([lp(2)]).state();
+        let got = insert_login_policies(
+            &state.db,
+            sys_login_policies::ActiveModel {
+                value: sea_orm::Set(Some("v".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.id, 2);
+        assert!(sql_log(&state.db)[0].starts_with("INSERT INTO \"sys_login_policies\""));
+        let err = insert_login_policies(&state_bare().db, Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let mut ret = lp(3);
+        ret.value = Some("/new".into());
+        let state = Script::new().q([ret]).state();
+        let mut a: sys_login_policies::ActiveModel = lp(3).into();
+        a.value = sea_orm::Set(Some("/new".into()));
+        let got = update_login_policies(&state.db, a).await.unwrap();
+        assert_eq!(got.value.as_deref(), Some("/new"));
+        assert!(sql_log(&state.db)[0].starts_with("UPDATE \"sys_login_policies\""));
+    }
+
+    #[tokio::test]
+    async fn delete_login_policies_sweeps_one_row() {
+        let state = Script::new().exec(1).state();
+        delete_login_policies(&state.db, 1).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_login_policies\""));
+        let err = delete_login_policies(&state_bare().db, 1).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

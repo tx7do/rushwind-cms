@@ -39,3 +39,115 @@ pub async fn delete_navigation_items(db: &DatabaseConnection, id: i64) -> Status
         .map_err(db_status)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+    use sea_orm::Set;
+
+    fn item(id: i64, navigation_id: i64) -> navigation_items::Model {
+        navigation_items::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            sort_order: Some(1),
+            tenant_id: None,
+            link_type: Some("URL".into()),
+            navigation_id: Some(navigation_id),
+            title: Some(format!("item-{id}")),
+            url: Some("/about".into()),
+            object_id: None,
+            icon: None,
+            description: None,
+            is_open_new_tab: Some(false),
+            is_invalid: Some(false),
+            required_permission: None,
+            parent_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn navigation_items_by_id_answers_the_row_or_the_labelled_not_found() {
+        let state = Script::new().q([item(9, 4)]).state();
+        let got = navigation_items_by_id(&state.db, 9).await.unwrap();
+        assert_eq!((got.id, got.navigation_id), (9, Some(4)));
+        assert!(sql_log(&state.db)[0].contains(r#""navigation_items"."id" = $1"#));
+        let state = Script::new().none().state();
+        let err = navigation_items_by_id(&state.db, 9).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "navigation items not found")
+        );
+        let err = navigation_items_by_id(&state_bare().db, 9)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_update_and_delete_speak_the_expected_statements() {
+        let fresh = navigation_items::ActiveModel {
+            navigation_id: Set(Some(4)),
+            title: Set(Some("关于".into())),
+            ..Default::default()
+        };
+        let state = Script::new().q([item(9, 4)]).state();
+        let inserted = insert_navigation_items(&state.db, fresh.clone())
+            .await
+            .unwrap();
+        assert_eq!(inserted.id, 9);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("INSERT INTO \"navigation_items\""),
+            "{}",
+            log[0]
+        );
+        let err = insert_navigation_items(&state_bare().db, fresh)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let state = Script::new().q([item(9, 4)]).state();
+        let updated = update_navigation_items(
+            &state.db,
+            navigation_items::ActiveModel {
+                url: Set(Some("/new".into())),
+                ..item(9, 4).into()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.id, 9);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("UPDATE \"navigation_items\""),
+            "{}",
+            log[0]
+        );
+        let err = update_navigation_items(
+            &state_bare().db,
+            navigation_items::ActiveModel {
+                url: Set(Some("/new".into())),
+                ..item(9, 4).into()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let state = Script::new().exec(1).state();
+        delete_navigation_items(&state.db, 9).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"navigation_items\""));
+        let err = delete_navigation_items(&state_bare().db, 9)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

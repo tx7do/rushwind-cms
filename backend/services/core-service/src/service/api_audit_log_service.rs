@@ -127,3 +127,159 @@ impl auditv1::api_audit_log_service_server::ApiAuditLogService for ApiAuditLogSe
         Ok(Response::new(pbjson_types::Empty {}))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use auditv1::api_audit_log_service_server::ApiAuditLogService as _;
+    use auditv1::get_api_audit_log_request::QueryBy;
+    use auditv1::{ApiAuditLog, CreateApiAuditLogRequest, GetApiAuditLogRequest};
+    use proto::proto::pagination::PagingRequest;
+    use std::sync::Arc;
+
+    fn log_row(id: i64) -> store::entities::sys_api_audit_logs::Model {
+        store::entities::sys_api_audit_logs::Model {
+            id,
+            created_at: None,
+            tenant_id: Some(0),
+            user_id: Some(7),
+            username: Some("admin".into()),
+            ip_address: Some("127.0.0.1".into()),
+            geo_location: None,
+            device_info: None,
+            referer: None,
+            app_version: None,
+            http_method: Some("GET".into()),
+            path: Some("/api/tasks".into()),
+            request_uri: None,
+            api_module: Some("task".into()),
+            api_operation: Some("core.task.list".into()),
+            api_description: None,
+            request_id: Some("req-1".into()),
+            trace_id: None,
+            span_id: None,
+            latency_ms: Some(12),
+            success: Some(true),
+            status_code: Some(200),
+            reason: None,
+            request_header: None,
+            request_body: None,
+            response: None,
+            log_hash: None,
+            signature: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn insert_api_audit_stamps_and_writes_the_row() {
+        let state = Script::new().q([log_row(1)]).state();
+        insert_api_audit(
+            &state.db,
+            ApiAuditLog {
+                latency_ms: Some(33),
+                status_code: Some(201),
+                success: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_api_audit_logs\""),
+            "{}",
+            log[0]
+        );
+        // The write failing surfaces as Internal.
+        let bare = state_bare();
+        let err = insert_api_audit(&bare.db, ApiAuditLog::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn list_maps_the_paged_rows_and_their_total() {
+        let state = Script::new().q([count_row(1)]).q([log_row(1)]).state();
+        let svc = ApiAuditLogService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        let item = &resp.items[0];
+        assert_eq!(item.id, Some(1));
+        assert_eq!(item.latency_ms, Some(12));
+        assert_eq!(item.status_code, Some(200));
+        assert_eq!(item.api_operation.as_deref(), Some("core.task.list"));
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("COUNT(*)"), "{}", log[0]);
+        // The page query failing answers Internal.
+        let svc = ApiAuditLogService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_resolves_only_by_id() {
+        let req = |q: Option<QueryBy>| {
+            Request::new(GetApiAuditLogRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let svc = ApiAuditLogService {
+            state: Script::new().q([log_row(2)]).state(),
+        };
+        let got = svc.get(req(Some(QueryBy::Id(2)))).await.unwrap().into_inner();
+        assert_eq!(got.id, Some(2));
+        assert_eq!(got.username.as_deref(), Some("admin"));
+
+        let svc = ApiAuditLogService { state: state_bare() };
+        let err = svc.get(req(None)).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        let svc = ApiAuditLogService {
+            state: Script::new().none().state(),
+        };
+        let err = svc.get(req(Some(QueryBy::Id(9)))).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn create_requires_the_data_and_writes() {
+        let svc = ApiAuditLogService { state: state_bare() };
+        let err = svc
+            .create(Request::new(CreateApiAuditLogRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        let state = Script::new().q([log_row(3)]).state();
+        let svc = ApiAuditLogService {
+            state: Arc::clone(&state),
+        };
+        svc.create(Request::new(CreateApiAuditLogRequest {
+            data: Some(ApiAuditLog {
+                path: Some("/x".into()),
+                ..Default::default()
+            }),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 1);
+    }
+}

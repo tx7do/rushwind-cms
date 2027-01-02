@@ -663,3 +663,609 @@ mod tests {
         assert!(text.contains("\"ouid\":42"), "{text}");
     }
 }
+
+/// The database-path tests ride sea-orm's scripted mock in the
+/// PostgreSQL dialect (bcrypt hashes ride cost 4 — verification reads
+/// the cost off the hash, and cost 12 keeps the suite slow).
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use aes::cipher::block_padding::Pkcs7;
+    use aes::cipher::KeyIvInit;
+    use base64::Engine as _;
+    use sea_orm::{DatabaseBackend, MockDatabase};
+
+    use crate::entities::sys_tenants;
+
+    /// The encrypt direction of the front-end AES layer (crypto.rs only
+    /// ships the decrypt half outside its own tests).
+    fn encrypt_login_credential(plain: &[u8]) -> String {
+        use aes::cipher::BlockEncryptMut;
+        type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
+        let mut out = vec![0u8; plain.len() + 16];
+        let len = Aes128CbcEnc::new(
+            crypto::DEFAULT_AES_KEY.into(),
+            crypto::DEFAULT_AES_KEY.into(),
+        )
+        .encrypt_padded_b2b_mut::<Pkcs7>(plain, &mut out)
+        .unwrap()
+        .len();
+        out.truncate(len);
+        base64::engine::general_purpose::STANDARD.encode(out)
+    }
+
+    /// A fast bcrypt hash (cost 4) of `password`.
+    fn fast_hash(password: &str) -> String {
+        bcrypt::hash(password, 4).unwrap()
+    }
+
+    fn credential(id: i64, status: &str, hash: &str) -> sys_user_credentials::Model {
+        sys_user_credentials::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            tenant_id: Some(3),
+            user_id: Some(7),
+            identity_type: Some("USERNAME".into()),
+            identifier: Some("alice".into()),
+            credential_type: Some("PASSWORD_HASH".into()),
+            credential: Some(hash.to_string()),
+            is_primary: Some(true),
+            status: Some(status.into()),
+            extra_info: None,
+            provider: None,
+            provider_account_id: None,
+            activate_token_hash: None,
+            activate_token_expires_at: None,
+            activate_token_used_at: None,
+            reset_token_hash: None,
+            reset_token_expires_at: None,
+            reset_token_used_at: None,
+        }
+    }
+
+    fn wire_password(plain: &str) -> String {
+        encrypt_login_credential(plain.as_bytes())
+    }
+
+    fn db_err() -> sea_orm::DbErr {
+        sea_orm::DbErr::Custom("boom".into())
+    }
+
+    fn ok(status: &str, password: &str) -> sea_orm::DatabaseConnection {
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[credential(1, status, &fast_hash(password))]])
+            .into_connection()
+    }
+
+    // ── verify_credential ────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn malformed_credential_wire_refuses_before_any_lookup() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        for wire in ["not base64!", ""] {
+            let err =
+                verify_credential(&db, 3, ("USERNAME", "alice".into()), wire).await.unwrap_err();
+            assert_eq!((err.status, err.reason), (401, "BAD_REQUEST"), "{wire}");
+            assert_eq!(err.message, "invalid credential format");
+        }
+        // No statement ever reached the database.
+        assert!(db.clone().into_transaction_log().is_empty());
+    }
+
+    #[tokio::test]
+    async fn named_tenant_miss_and_disabled_row_answer_user_not_found() {
+        // A named tenant with no row: the plain miss (no fallback).
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<sys_user_credentials::Model>::new()])
+            .into_connection();
+        let err = verify_credential(&db, 5, ("USERNAME", "alice".into()), &wire_password("pw"))
+            .await
+            .unwrap_err();
+        assert_eq!((err.status, err.reason), (401, "USER_NOT_FOUND"));
+        assert_eq!(err.message, "user not found");
+
+        // The row exists but is disabled: the same answer.
+        let db = ok("DISABLED", "pw");
+        let err = verify_credential(&db, 3, ("USERNAME", "alice".into()), &wire_password("pw"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.reason, "USER_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn platform_miss_falls_back_across_tenants() {
+        // No candidate at all: the plain miss.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([
+                Vec::<sys_user_credentials::Model>::new(),
+                Vec::<sys_user_credentials::Model>::new(),
+            ])
+            .into_connection();
+        let err = verify_credential(&db, 0, ("USERNAME", "alice".into()), &wire_password("pw"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.reason, "USER_NOT_FOUND");
+
+        // Two candidates: ambiguous without a tenant code — refused
+        // before any password work.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([
+                Vec::<sys_user_credentials::Model>::new(),
+                vec![
+                    credential(1, "ENABLED", &fast_hash("pw")),
+                    credential(2, "ENABLED", &fast_hash("pw")),
+                ],
+            ])
+            .into_connection();
+        let err = verify_credential(&db, 0, ("USERNAME", "alice".into()), &wire_password("pw"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message, "ambiguous identifier, tenant code required");
+
+        // Exactly one candidate: the match proceeds on its own tenant.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([
+                Vec::<sys_user_credentials::Model>::new(),
+                vec![credential(1, "ENABLED", &fast_hash("s3cret"))],
+            ])
+            .into_connection();
+        let (uid, tid) =
+            verify_credential(&db, 0, ("USERNAME", "alice".into()), &wire_password("s3cret"))
+                .await
+                .unwrap();
+        assert_eq!((uid, tid), (7, 3));
+
+        // The single candidate with the wrong password: the password split.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([
+                Vec::<sys_user_credentials::Model>::new(),
+                vec![credential(1, "ENABLED", &fast_hash("s3cret"))],
+            ])
+            .into_connection();
+        let err = verify_credential(&db, 0, ("USERNAME", "alice".into()), &wire_password("nope"))
+            .await
+            .unwrap_err();
+        assert_eq!((err.status, err.reason), (401, "INVALID_PASSWORD"));
+        assert_eq!(err.message, "incorrect password");
+    }
+
+    #[tokio::test]
+    async fn the_happy_path_answers_the_user_and_its_tenant() {
+        let db = ok("ENABLED", "s3cret");
+        let (uid, tid) =
+            verify_credential(&db, 3, ("USERNAME", "alice".into()), &wire_password("s3cret"))
+                .await
+                .unwrap();
+        assert_eq!((uid, tid), (7, 3));
+        // The wrong password against the same row: INVALID_PASSWORD.
+        let db = ok("ENABLED", "s3cret");
+        let err = verify_credential(&db, 3, ("USERNAME", "alice".into()), &wire_password("nope"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.reason, "INVALID_PASSWORD");
+    }
+
+    #[tokio::test]
+    async fn a_database_failure_maps_to_the_unknown_envelope() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([db_err()])
+            .into_connection();
+        let err = verify_credential(&db, 3, ("USERNAME", "alice".into()), &wire_password("pw"))
+            .await
+            .unwrap_err();
+        assert_eq!((err.status, err.reason), (500, ""));
+    }
+
+    // ── verify_credential_plain ──────────────────────────────────────
+
+    #[tokio::test]
+    async fn plain_verification_covers_the_three_outcomes() {
+        // The miss (the equalizer runs, then the fixed refusal).
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<sys_user_credentials::Model>::new()])
+            .into_connection();
+        let err = verify_credential_plain(&db, 3, ("USERNAME", "alice".into()), "pw")
+            .await
+            .unwrap_err();
+        assert_eq!((err.status, err.reason), (401, "USER_NOT_FOUND"));
+        assert_eq!(err.message, "user not found");
+
+        // The wrong password.
+        let db = ok("ENABLED", "s3cret");
+        let err = verify_credential_plain(&db, 3, ("USERNAME", "alice".into()), "nope")
+            .await
+            .unwrap_err();
+        assert_eq!((err.status, err.reason), (401, "INVALID_PASSWORD"));
+        assert_eq!(err.message, "incorrect password");
+
+        // The match answers the user id.
+        let db = ok("ENABLED", "s3cret");
+        let uid = verify_credential_plain(&db, 3, ("USERNAME", "alice".into()), "s3cret")
+            .await
+            .unwrap();
+        assert_eq!(uid, 7);
+
+        // A database failure maps to the Unknown envelope.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([db_err()])
+            .into_connection();
+        let err = verify_credential_plain(&db, 3, ("USERNAME", "alice".into()), "pw")
+            .await
+            .unwrap_err();
+        assert_eq!((err.status, err.reason), (500, ""));
+    }
+
+    // ── role_codes_of_user ───────────────────────────────────────────
+
+    #[tokio::test]
+    async fn role_codes_read_the_active_bindings_only() {
+        fn binding(id: i64, role_id: i64, status: &str) -> sys_user_roles::Model {
+            sys_user_roles::Model {
+                id,
+                created_at: None,
+                updated_at: None,
+                deleted_at: None,
+                created_by: None,
+                updated_by: None,
+                deleted_by: None,
+                tenant_id: None,
+                user_id: 7,
+                role_id,
+                start_at: None,
+                end_at: None,
+                assigned_at: None,
+                assigned_by: None,
+                is_primary: true,
+                status: status.into(),
+            }
+        }
+        fn role(id: i64, code: Option<&str>, status: &str) -> sys_roles::Model {
+            sys_roles::Model {
+                id,
+                created_at: None,
+                updated_at: None,
+                deleted_at: None,
+                created_by: None,
+                updated_by: None,
+                deleted_by: None,
+                remark: None,
+                description: None,
+                sort_order: None,
+                tenant_id: None,
+                status: status.into(),
+                name: None,
+                code: code.map(str::to_owned),
+                is_protected: false,
+                r#type: "COMMON".into(),
+                parent_id: None,
+            }
+        }
+
+        // No bindings: an empty answer without the roles query.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<sys_user_roles::Model>::new()])
+            .into_connection();
+        assert!(role_codes_of_user(&db, 7).await.unwrap().is_empty());
+
+        // The bindings load; only the ON roles surface, codeless roles drop.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[binding(1, 10, "ACTIVE"), binding(2, 11, "ACTIVE")]])
+            .append_query_results([[role(10, Some("editor"), "ON"), role(11, None, "OFF")]])
+            .into_connection();
+        let codes = role_codes_of_user(&db, 7).await.unwrap();
+        assert_eq!(codes, ["editor"]);
+
+        // A database failure propagates.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([db_err()])
+            .into_connection();
+        assert!(role_codes_of_user(&db, 7).await.is_err());
+    }
+
+    // ── resolve_authority ────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn the_authority_gate_refuses_every_insufficiency() {
+        fn permission(id: i64, code: &str) -> sys_permissions::Model {
+            sys_permissions::Model {
+                id,
+                created_at: None,
+                updated_at: None,
+                deleted_at: None,
+                created_by: None,
+                updated_by: None,
+                deleted_by: None,
+                status: "ON".into(),
+                description: None,
+                tenant_id: None,
+                name: code.into(),
+                code: code.into(),
+                group_id: None,
+            }
+        }
+        fn role(id: i64, code: Option<&str>) -> sys_roles::Model {
+            sys_roles::Model {
+                id,
+                created_at: None,
+                updated_at: None,
+                deleted_at: None,
+                created_by: None,
+                updated_by: None,
+                deleted_by: None,
+                remark: None,
+                description: None,
+                sort_order: None,
+                tenant_id: None,
+                status: "ON".into(),
+                name: None,
+                code: code.map(str::to_owned),
+                is_protected: false,
+                r#type: "COMMON".into(),
+                parent_id: None,
+            }
+        }
+        fn binding(role_id: i64) -> sys_user_roles::Model {
+            sys_user_roles::Model {
+                id: role_id,
+                created_at: None,
+                updated_at: None,
+                deleted_at: None,
+                created_by: None,
+                updated_by: None,
+                deleted_by: None,
+                tenant_id: None,
+                user_id: 7,
+                role_id,
+                start_at: None,
+                end_at: None,
+                assigned_at: None,
+                assigned_by: None,
+                is_primary: true,
+                status: "ACTIVE".into(),
+            }
+        }
+        fn grant(role_id: i64, permission_id: i64) -> sys_role_permissions::Model {
+            sys_role_permissions::Model {
+                id: permission_id,
+                created_at: None,
+                updated_at: None,
+                deleted_at: None,
+                created_by: None,
+                updated_by: None,
+                deleted_by: None,
+                tenant_id: None,
+                status: "ON".into(),
+                role_id,
+                permission_id,
+                effect: None,
+                priority: None,
+            }
+        }
+        async fn forbidden(db: sea_orm::DatabaseConnection) {
+            let mut codes = Vec::new();
+            let err = resolve_authority(&db, 7, "admin:user:list", &mut codes)
+                .await
+                .unwrap_err();
+            assert_eq!((err.status, err.reason), (403, "FORBIDDEN"));
+            assert_eq!(err.message, "insufficient authority");
+            assert!(codes.is_empty());
+        }
+
+        // No role bindings.
+        forbidden(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([Vec::<sys_user_roles::Model>::new()])
+                .into_connection(),
+        )
+            .await;
+        // Bindings without granted permissions.
+        forbidden(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[binding(10)]])
+                .append_query_results([Vec::<sys_role_permissions::Model>::new()])
+                .into_connection(),
+        )
+            .await;
+        // Permissions that miss the required code.
+        forbidden(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[binding(10)]])
+                .append_query_results([[grant(10, 50)]])
+                .append_query_results([[permission(50, "other:code")]])
+                .into_connection(),
+        )
+            .await;
+        // The gate passes but the roles carry no codes.
+        forbidden(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[binding(10)]])
+                .append_query_results([[grant(10, 50)]])
+                .append_query_results([[permission(50, "admin:user:list")]])
+                .append_query_results([[role(10, None)]])
+                .into_connection(),
+        )
+            .await;
+
+        // The happy path: the codes fill in.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[binding(10), binding(11)]])
+            .append_query_results([[grant(10, 50)]])
+            .append_query_results([[permission(50, "admin:user:list")]])
+            .append_query_results([[role(10, Some("platform:admin")), role(11, None)]])
+            .into_connection();
+        let mut codes = Vec::new();
+        resolve_authority(&db, 7, "admin:user:list", &mut codes)
+            .await
+            .unwrap();
+        assert_eq!(codes, ["platform:admin"]);
+
+        // A database failure maps to the Unknown envelope.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([db_err()])
+            .into_connection();
+        let mut codes = Vec::new();
+        let err = resolve_authority(&db, 7, "x", &mut codes).await.unwrap_err();
+        assert_eq!((err.status, err.reason), (500, ""));
+    }
+
+    // ── register_user ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn register_rejects_duplicate_usernames() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[credential(1, "ENABLED", &fast_hash("x"))]])
+            .into_connection();
+        let err = register_user(&db, "", "alice", "pw", None).await.unwrap_err();
+        assert_eq!((err.status, err.reason), (409, "CONFLICT"));
+        assert_eq!(err.message, "username already exists");
+    }
+
+    #[tokio::test]
+    async fn register_creates_the_user_credential_and_default_role() {
+        fn role(id: i64) -> sys_roles::Model {
+            sys_roles::Model {
+                id,
+                created_at: None,
+                updated_at: None,
+                deleted_at: None,
+                created_by: None,
+                updated_by: None,
+                deleted_by: None,
+                remark: None,
+                description: None,
+                sort_order: None,
+                tenant_id: Some(5),
+                status: "ON".into(),
+                name: None,
+                code: Some("tenant:user".into()),
+                is_protected: false,
+                r#type: "COMMON".into(),
+                parent_id: None,
+            }
+        }
+
+        fn user_row() -> sys_users::Model {
+            sys_users::Model {
+                id: 77,
+                created_by: None,
+                updated_by: None,
+                deleted_by: None,
+                created_at: None,
+                updated_at: None,
+                deleted_at: None,
+                remark: None,
+                tenant_id: Some(5),
+                username: Some("alice".into()),
+                nickname: None,
+                realname: None,
+                email: None,
+                mobile: None,
+                telephone: None,
+                avatar: None,
+                address: None,
+                region: None,
+                description: None,
+                gender: None,
+                last_login_at: None,
+                last_login_ip: None,
+                locked_until: None,
+                status: Some("NORMAL".into()),
+            }
+        }
+        fn credential_row() -> sys_user_credentials::Model {
+            credential(9, "ENABLED", &fast_hash("pw"))
+        }
+        fn user_role_row() -> sys_user_roles::Model {
+            sys_user_roles::Model {
+                id: 12,
+                created_at: None,
+                updated_at: None,
+                deleted_at: None,
+                created_by: None,
+                updated_by: None,
+                deleted_by: None,
+                tenant_id: Some(5),
+                user_id: 77,
+                role_id: 30,
+                start_at: None,
+                end_at: None,
+                assigned_at: None,
+                assigned_by: None,
+                is_primary: true,
+                status: "ACTIVE".into(),
+            }
+        }
+
+        // Tenant mode: the code resolves, the user + credential insert,
+        // the tenant:user role binds.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[sys_tenants::Model {
+                id: 5,
+                created_at: None,
+                updated_at: None,
+                deleted_at: None,
+                created_by: None,
+                updated_by: None,
+                deleted_by: None,
+                remark: None,
+                name: None,
+                code: Some("acme".into()),
+                logo_url: None,
+                domain: None,
+                industry: None,
+                admin_user_id: None,
+                status: None,
+                r#type: None,
+                audit_status: None,
+                subscription_at: None,
+                unsubscribe_at: None,
+                subscription_plan: None,
+                expired_at: None,
+            }]])
+            .append_query_results([Vec::<sys_user_credentials::Model>::new()])
+            .append_query_results([[user_row()]])
+            .append_query_results([[credential_row()]])
+            .append_query_results([[role(30)]])
+            .append_query_results([[user_role_row()]])
+            .into_connection();
+        let uid = register_user(&db, " acme ", "alice", "pw", Some("a@b.c"))
+            .await
+            .unwrap();
+        assert_eq!(uid, 77, "the RETURNING row's own id answers");
+
+        // Platform mode (no tenant code): the tenant lookup is skipped,
+        // the role lookup misses, and no binding inserts.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<sys_user_credentials::Model>::new()])
+            .append_query_results([[user_row()]])
+            .append_query_results([[credential_row()]])
+            .append_query_results([Vec::<sys_roles::Model>::new()])
+            .into_connection();
+        register_user(&db, "", "bob", "pw", None).await.unwrap();
+
+        // A database failure mid-chain propagates (the transaction
+        // rolls back on drop).
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<sys_user_credentials::Model>::new()])
+            .append_query_errors([db_err()])
+            .into_connection();
+        assert!(register_user(&db, "", "bob", "pw", None).await.is_err());
+    }
+
+    // ── authority_of ─────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn the_authority_bundle_defaults_the_missing_user() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<sys_users::Model>::new()])
+            .append_query_results([Vec::<sys_user_roles::Model>::new()])
+            .into_connection();
+        let a = authority_of(&db, 7).await.unwrap();
+        assert_eq!(a.user_id, 7);
+        assert_eq!(a.tenant_id, 0);
+        assert!(a.username.is_empty());
+        assert!(a.role_codes.is_empty());
+    }
+}

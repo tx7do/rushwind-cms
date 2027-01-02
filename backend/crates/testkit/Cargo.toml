@@ -1,0 +1,19 @@
+[package]
+name = "testkit"
+description = "In-process test doubles shared by the service crates' tests: a minimal RESP2 Redis server (the exact command surface the token store, the captcha store, and the login limiter use) and helpers around it. Test-only — never a runtime dependency."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+# The client face the fake answers (the manager helper); testkit is
+# itself test-only by charter.
+redis = { workspace = true }
+# SCRIPT LOAD must answer the client's own SHA1 (it debug-asserts it).
+sha1_smol = "1"

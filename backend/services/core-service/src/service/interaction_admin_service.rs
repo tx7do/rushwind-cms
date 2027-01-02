@@ -259,3 +259,331 @@ impl InteractionAdminService {
         .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{count_row, sql_log, state_bare, Script};
+    use interactionv1::interaction_admin_service_server::InteractionAdminService as _;
+
+    fn svc_of(state: &Arc<AppState>) -> InteractionAdminService {
+        InteractionAdminService {
+            state: Arc::clone(state),
+        }
+    }
+
+    /// A request carrying the platform-operator identity.
+    fn admin_request<T>(msg: T) -> Request<T> {
+        let mut request = Request::new(msg);
+        request
+            .metadata_mut()
+            .insert("x-user-id", "42".parse().unwrap());
+        request
+    }
+
+    fn like_row(id: i64, post_id: i64) -> post_likes::Model {
+        post_likes::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            tenant_id: Some(0),
+            user_id: Some(2),
+            post_id: Some(post_id),
+        }
+    }
+
+    fn counter_row(id: i64, target_type: i16, metric: i16, count: i64) -> interaction_counters::Model {
+        interaction_counters::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            tenant_id: Some(0),
+            target_type: Some(target_type),
+            target_id: Some(9),
+            metric: Some(metric),
+            count: Some(count),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_faces_require_the_platform_operator() {
+        // No identity: 401.
+        let err = svc_of(&state_bare())
+            .purge_target_interactions(Request::new(
+                interactionv1::PurgeTargetInteractionsRequest::default(),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        // A tenant operator: 403.
+        let mut request = Request::new(interactionv1::PurgeTargetInteractionsRequest::default());
+        request
+            .metadata_mut()
+            .insert("x-user-id", "42".parse().unwrap());
+        request
+            .metadata_mut()
+            .insert("x-tenant-id", "7".parse().unwrap());
+        let err = svc_of(&state_bare())
+            .purge_target_interactions(request)
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "platform admin only");
+        // An unknown target family is a bad request — before any statement.
+        let err = svc_of(&state_bare())
+            .purge_target_interactions(admin_request(interactionv1::PurgeTargetInteractionsRequest {
+                target_type: 3,
+                target_id: 9,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "invalid target type");
+    }
+
+    #[tokio::test]
+    async fn purge_target_wipes_the_ledgers_and_counters_in_one_txn() {
+        // post family: the post's likes + watches + the LIKE/WATCH counters.
+        let state = Script::new().exec(2).exec(1).exec(2).state();
+        let svc = svc_of(&state);
+        let resp = svc
+            .purge_target_interactions(admin_request(interactionv1::PurgeTargetInteractionsRequest {
+                target_type: 1,
+                target_id: 9,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.affected_rows, 3);
+        let log = sql_log(&state.db);
+        // BEGIN, the three wipes, COMMIT — and the best-effort audit row
+        // (a failed audit write never fails the RPC: none was queued).
+        assert_eq!(log[0], "BEGIN", "{}", log[0]);
+        assert!(log[1].starts_with("DELETE FROM \"post_likes\""), "{}", log[1]);
+        assert!(log[2].starts_with("DELETE FROM \"post_watches\""), "{}", log[2]);
+        assert!(
+            log[3].starts_with("DELETE FROM \"interaction_counters\""),
+            "{}",
+            log[3]
+        );
+        assert_eq!(log[4], "COMMIT", "{}", log[4]);
+
+        // comment family: the comment's likes ride the comment branch.
+        let state = Script::new().exec(4).exec(0).exec(0).state();
+        let resp = svc_of(&state)
+            .purge_target_interactions(admin_request(interactionv1::PurgeTargetInteractionsRequest {
+                target_type: 2,
+                target_id: 9,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.affected_rows, 4);
+        assert!(sql_log(&state.db)[1].starts_with("DELETE FROM \"comment_likes\""));
+
+        // A failing wipe surfaces as Internal (the audit still best-efforts).
+        let err = svc_of(&state_bare())
+            .purge_target_interactions(admin_request(interactionv1::PurgeTargetInteractionsRequest {
+                target_type: 1,
+                target_id: 9,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn purge_user_rolls_the_counters_back_and_wipes() {
+        // An empty ledger set wipes nothing: three scans, three wipes.
+        let state = Script::new()
+            .none()
+            .exec(0)
+            .none()
+            .exec(0)
+            .none()
+            .exec(0)
+            .state();
+        let resp = svc_of(&state)
+            .purge_user_interactions(admin_request(interactionv1::PurgeUserInteractionsRequest {
+                user_id: 2,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.affected_rows, 0);
+        let log = sql_log(&state.db);
+        assert_eq!(log[0], "BEGIN", "{}", log[0]);
+        assert!(log[1].contains("\"post_likes\""), "{}", log[1]);
+        assert!(log[2].starts_with("DELETE FROM \"post_likes\""), "{}", log[2]);
+        assert!(log[3].contains("\"comment_likes\""), "{}", log[3]);
+        assert!(log[4].starts_with("DELETE FROM \"comment_likes\""), "{}", log[4]);
+        assert!(log[5].contains("\"post_watches\""), "{}", log[5]);
+        assert!(log[6].starts_with("DELETE FROM \"post_watches\""), "{}", log[6]);
+        assert_eq!(log[7], "COMMIT", "{}", log[7]);
+
+        // One post like with drift: its counter rolls back to the ledger
+        // truth before the wipe, and the row counts as affected.
+        let state = Script::new()
+            .q([like_row(1, 9)])
+            .q([counter_row(2, 1, 1, 3)])
+            .q([counter_row(2, 1, 1, 2)])
+            .exec(0)
+            .none()
+            .exec(0)
+            .none()
+            .exec(0)
+            .state();
+        let resp = svc_of(&state)
+            .purge_user_interactions(admin_request(interactionv1::PurgeUserInteractionsRequest {
+                user_id: 2,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.affected_rows, 1);
+        let log = sql_log(&state.db);
+        assert!(
+            log[3].starts_with("UPDATE \"interaction_counters\""),
+            "{}",
+            log[3]
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_counter_recounts_from_the_ledger() {
+        // LIKE on a post counts post likes; the counter agrees → no write.
+        let state = Script::new()
+            .q([count_row(2)])
+            .q([counter_row(1, 1, 1, 2)])
+            .state();
+        let resp = svc_of(&state)
+            .reset_counter(admin_request(interactionv1::ResetCounterRequest {
+                target_type: 1,
+                target_id: 9,
+                metric: 1,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.recount, 2);
+        // COUNT(*) before the txn, then BEGIN + counter read + COMMIT,
+        // then the best-effort audit row.
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 5, "{}", log.join(" | "));
+        assert!(log[0].contains("COUNT(*)"), "{}", log[0]);
+        assert_eq!(log[1], "BEGIN", "{}", log[1]);
+        assert!(log[2].contains("\"interaction_counters\""), "{}", log[2]);
+        assert_eq!(log[3], "COMMIT", "{}", log[3]);
+
+        // Drift: the counter is pushed to the recount inside the txn.
+        let state = Script::new()
+            .q([count_row(5)])
+            .q([counter_row(1, 1, 1, 2)])
+            .q([counter_row(1, 1, 1, 2)])
+            .q([counter_row(1, 1, 1, 5)])
+            .state();
+        let resp = svc_of(&state)
+            .reset_counter(admin_request(interactionv1::ResetCounterRequest {
+                target_type: 1,
+                target_id: 9,
+                metric: 1,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.recount, 5);
+        let log = sql_log(&state.db);
+        assert!(
+            log[4].starts_with("UPDATE \"interaction_counters\""),
+            "{}",
+            log[4]
+        );
+
+        // WATCH always recounts post watches; a missing counter row is
+        // created at the recount.
+        let state = Script::new()
+            .q([count_row(3)])
+            .none()
+            .none()
+            .q([counter_row(3, 1, 2, 3)])
+            .state();
+        let resp = svc_of(&state)
+            .reset_counter(admin_request(interactionv1::ResetCounterRequest {
+                target_type: 1,
+                target_id: 9,
+                metric: 2,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.recount, 3);
+        let log = sql_log(&state.db);
+        assert!(
+            log[4].starts_with("INSERT INTO \"interaction_counters\""),
+            "{}",
+            log[4]
+        );
+
+        // LIKE on a comment target counts comment likes.
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([counter_row(2, 2, 1, 1)])
+            .state();
+        let resp = svc_of(&state)
+            .reset_counter(admin_request(interactionv1::ResetCounterRequest {
+                target_type: 2,
+                target_id: 9,
+                metric: 1,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.recount, 1);
+        assert!(sql_log(&state.db)[0].contains("\"comment_likes\""));
+    }
+
+    #[tokio::test]
+    async fn reset_counter_refuses_the_unknown_families_before_any_statement() {
+        // LIKE on a page target: no ledger family.
+        let err = svc_of(&state_bare())
+            .reset_counter(admin_request(interactionv1::ResetCounterRequest {
+                target_type: 3,
+                target_id: 9,
+                metric: 1,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "invalid target type");
+        // An undeclared metric.
+        let err = svc_of(&state_bare())
+            .reset_counter(admin_request(interactionv1::ResetCounterRequest {
+                target_type: 1,
+                target_id: 9,
+                metric: 3,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "invalid metric");
+        // No identity: 401 leads.
+        let err = svc_of(&state_bare())
+            .reset_counter(Request::new(interactionv1::ResetCounterRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn the_admin_get_counts_shares_the_public_face() {
+        let svc = svc_of(&Script::new().q([counter_row(1, 1, 1, 3)]).state());
+        let resp = svc
+            .get_counts(Request::new(interactionv1::GetCountsRequest {
+                target_ids: vec![9],
+                metrics: vec![1],
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.counts[&9].counts[0].count, 3);
+    }
+}

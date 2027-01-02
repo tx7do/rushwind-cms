@@ -40,3 +40,105 @@ pub async fn delete_tenants(db: &DatabaseConnection, id: i64) -> StatusResult<()
         .map_err(db_status)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+    use sea_orm::Set;
+
+    fn tenant(id: i64) -> sys_tenants::Model {
+        sys_tenants::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            remark: None,
+            name: Some(format!("tenant-{id}")),
+            code: Some(format!("t{id}")),
+            logo_url: None,
+            domain: None,
+            industry: None,
+            admin_user_id: None,
+            status: Some("ON".into()),
+            r#type: None,
+            audit_status: None,
+            subscription_at: None,
+            unsubscribe_at: None,
+            subscription_plan: None,
+            expired_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn tenants_by_id_answers_the_row_or_the_labelled_not_found() {
+        let state = Script::new().q([tenant(5)]).state();
+        let got = tenants_by_id(&state.db, 5).await.unwrap();
+        assert_eq!((got.id, got.code.as_deref()), (5, Some("t5")));
+        assert!(sql_log(&state.db)[0].contains(r#""sys_tenants"."id" = $1"#));
+        let state = Script::new().none().state();
+        let err = tenants_by_id(&state.db, 5).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "tenants not found")
+        );
+        let err = tenants_by_id(&state_bare().db, 5).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_update_and_delete_speak_the_expected_statements() {
+        let fresh = sys_tenants::ActiveModel {
+            name: Set(Some("ACME".into())),
+            code: Set(Some("acme".into())),
+            status: Set(Some("ON".into())),
+            ..Default::default()
+        };
+        let state = Script::new().q([tenant(5)]).state();
+        let inserted = insert_tenants(&state.db, fresh.clone()).await.unwrap();
+        assert_eq!(inserted.id, 5);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_tenants\""),
+            "{}",
+            log[0]
+        );
+        let err = insert_tenants(&state_bare().db, fresh).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let state = Script::new().q([tenant(5)]).state();
+        let updated = update_tenants(
+            &state.db,
+            sys_tenants::ActiveModel {
+                admin_user_id: Set(Some(9)),
+                ..tenant(5).into()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.id, 5);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("UPDATE \"sys_tenants\""), "{}", log[0]);
+        let err = update_tenants(
+            &state_bare().db,
+            sys_tenants::ActiveModel {
+                admin_user_id: Set(Some(9)),
+                ..tenant(5).into()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let state = Script::new().exec(1).state();
+        delete_tenants(&state.db, 5).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_tenants\""));
+        let err = delete_tenants(&state_bare().db, 5).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

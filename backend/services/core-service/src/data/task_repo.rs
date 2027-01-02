@@ -66,3 +66,120 @@ pub async fn delete_task_scoped(
     del.exec(db).await.map_err(db_status)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+
+    fn task(id: i64) -> sys_tasks::Model {
+        sys_tasks::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            remark: None,
+            tenant_id: Some(0),
+            r#type: Some("PERIODIC".into()),
+            type_name: Some("backup".into()),
+            task_payload: None,
+            cron_spec: Some("0 0 * * *".into()),
+            task_options: None,
+            enable: Some(true),
+        }
+    }
+
+    #[tokio::test]
+    async fn tasks_by_id_hits_misses_and_fails() {
+        let state = Script::new().q([task(1)]).state();
+        let got = tasks_by_id(&state.db, 1).await.unwrap();
+        assert_eq!(got.type_name.as_deref(), Some("backup"));
+
+        let state = Script::new().none().state();
+        let err = tasks_by_id(&state.db, 9).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "tasks not found")
+        );
+        let err = tasks_by_id(&state_bare().db, 1).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_and_update_ride_the_returning_queue() {
+        let state = Script::new().q([task(2)]).state();
+        let got = insert_tasks(
+            &state.db,
+            sys_tasks::ActiveModel {
+                type_name: sea_orm::Set(Some("t".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.id, 2);
+        assert!(sql_log(&state.db)[0].starts_with("INSERT INTO \"sys_tasks\""));
+        let err = insert_tasks(&state_bare().db, Default::default()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let mut ret = task(3);
+        ret.enable = Some(false);
+        let state = Script::new().q([ret]).state();
+        let mut a: sys_tasks::ActiveModel = task(3).into();
+        a.enable = sea_orm::Set(Some(false));
+        let got = update_tasks(&state.db, a).await.unwrap();
+        assert_eq!(got.enable, Some(false));
+        assert!(sql_log(&state.db)[0].starts_with("UPDATE \"sys_tasks\""));
+    }
+
+    #[tokio::test]
+    async fn delete_tasks_sweeps_one_row() {
+        let state = Script::new().exec(1).state();
+        delete_tasks(&state.db, 1).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_tasks\""));
+        let err = delete_tasks(&state_bare().db, 1).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn task_by_type_name_scopes_by_tenant() {
+        let state = Script::new().q([task(4)]).state();
+        let got = task_by_type_name(&state.db, "backup", 0).await.unwrap();
+        assert_eq!(got.map(|r| r.id), Some(4));
+        let log = sql_log(&state.db);
+        assert!(log[0].contains("\"type_name\""));
+        assert!(log[0].contains("\"tenant_id\""));
+
+        let state = Script::new().none().state();
+        let got = task_by_type_name(&state.db, "backup", 5).await.unwrap();
+        assert!(got.is_none());
+        let err = task_by_type_name(&state_bare().db, "backup", 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn delete_task_scopes_optionally_by_tenant() {
+        // Unscoped: the plain id delete.
+        let state = Script::new().exec(1).state();
+        delete_task_scoped(&state.db, 1, None).await.unwrap();
+        let log = sql_log(&state.db);
+        assert!(log[0].starts_with("DELETE FROM \"sys_tasks\""), "{}", log[0]);
+        assert!(!log[0].contains("tenant_id"), "{}", log[0]);
+
+        // Tenant-scoped: the predicate rides along.
+        let state = Script::new().exec(1).state();
+        delete_task_scoped(&state.db, 1, Some(5)).await.unwrap();
+        let log = sql_log(&state.db);
+        assert!(log[0].contains("\"tenant_id\""), "{}", log[0]);
+
+        let err = delete_task_scoped(&state_bare().db, 1, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

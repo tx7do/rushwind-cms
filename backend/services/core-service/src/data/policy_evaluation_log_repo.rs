@@ -62,3 +62,86 @@ pub async fn insert(
     .map_err(db_status)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{count_row, sql_log, state_bare, Script};
+
+    fn log_row(id: i64) -> entity::Model {
+        entity::Model {
+            id,
+            created_at: None,
+            tenant_id: Some(1),
+            user_id: 7,
+            membership_id: 8,
+            permission_id: 9,
+            policy_id: None,
+            request_path: Some("/x".into()),
+            request_method: Some("GET".into()),
+            result: true,
+            effect_details: None,
+            scope_sql: None,
+            ip_address: None,
+            trace_id: None,
+            evaluation_context: None,
+            log_hash: None,
+            signature: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn list_pages_count_then_select() {
+        let state = Script::new().q([count_row(1)]).q([log_row(1)]).state();
+        let (rows, total) = list(&state.db, &PagingRequest::default()).await.unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, 1);
+        let err = list(&state_bare().db, &PagingRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn by_id_hits_misses_and_fails() {
+        let state = Script::new().q([log_row(2)]).state();
+        let got = by_id(&state.db, 2).await.unwrap();
+        assert_eq!(got.id, 2);
+
+        let state = Script::new().none().state();
+        let err = by_id(&state.db, 9).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "policy evaluation log not found")
+        );
+        let err = by_id(&state_bare().db, 2).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_appends_the_row_verbatim() {
+        let state = Script::new().q([log_row(3)]).state();
+        insert(
+            &state.db,
+            permv1::PolicyEvaluationLog {
+                user_id: Some(7),
+                result: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_policy_evaluation_logs\""),
+            "{}",
+            log[0]
+        );
+        let err = insert(&state_bare().db, permv1::PolicyEvaluationLog::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

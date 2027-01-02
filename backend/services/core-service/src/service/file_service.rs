@@ -1033,3 +1033,999 @@ mod tests {
         assert_eq!(join_object_url("", "bucket", "key"), "/bucket/key");
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use proto::proto::google::api::HttpBody;
+    use proto::proto::pagination::PagingRequest;
+    use std::path::{Path, PathBuf};
+    use storagev1::delete_file_request::QueryBy as DeleteBy;
+    use storagev1::download_file_request::Selector;
+    use storagev1::file_service_server::FileService as _;
+    use storagev1::file_transfer_service_client::FileTransferServiceClient;
+    use storagev1::file_transfer_service_server::FileTransferService as _;
+    use storagev1::file_transfer_service_server::FileTransferServiceServer;
+    use storagev1::get_file_request::QueryBy as GetBy;
+    use storagev1::{CreateFileRequest, DeleteFileRequest, DownloadFileRequest, UpdateFileRequest};
+    use tokio_stream::StreamExt as _;
+
+    use sha2::Digest as _;
+
+    // ── the fixtures ─────────────────────────────────────────────────
+
+    /// A timestamp `seconds` after the epoch, UTC.
+    fn at(seconds: i64) -> chrono::DateTime<chrono::FixedOffset> {
+        use chrono::TimeZone as _;
+        chrono::FixedOffset::east_opt(0)
+            .unwrap()
+            .timestamp_opt(seconds, 0)
+            .single()
+            .unwrap()
+    }
+
+    /// A files row as the local-disk store records it (tenant 3, owned
+    /// by operator 7).
+    fn file_row(id: i64) -> files::Model {
+        files::Model {
+            id,
+            created_at: Some(at(1_700_000_000)),
+            updated_at: None,
+            deleted_at: None,
+            created_by: Some(7),
+            updated_by: None,
+            deleted_by: None,
+            remark: None,
+            tenant_id: Some(3),
+            provider: Some("LOCAL".into()),
+            bucket_name: None,
+            file_directory: Some("/tmp/rushwind-cms-files/20260102".into()),
+            file_guid: Some(format!("guid-{id}")),
+            save_file_name: Some(format!("{id}.bin")),
+            file_name: Some("report.pdf".into()),
+            extension: Some("pdf".into()),
+            size: Some(1536),
+            size_format: Some("1.5KB".into()),
+            link_url: Some("/admin/v1/file/download?fileGuid=guid".into()),
+            content_hash: Some("deadbeef".into()),
+        }
+    }
+
+    /// A files row as the object store records it (no size recorded).
+    fn minio_row(id: i64) -> files::Model {
+        files::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: Some(7),
+            updated_by: None,
+            deleted_by: None,
+            remark: None,
+            tenant_id: Some(0),
+            provider: Some("MINIO".into()),
+            bucket_name: Some("images".into()),
+            file_directory: Some("dir".into()),
+            file_guid: Some(format!("guid-{id}")),
+            save_file_name: Some("obj.png".into()),
+            file_name: Some("pic.png".into()),
+            extension: Some("png".into()),
+            size: None,
+            size_format: None,
+            link_url: Some("http://host/images/dir/obj.png".into()),
+            content_hash: None,
+        }
+    }
+
+    fn svc_of(state: &Arc<AppState>) -> FileService {
+        FileService {
+            state: Arc::clone(state),
+        }
+    }
+
+    /// Every statement executed so far, drained from the mock's log in
+    /// execution order: its SQL and its bound values.
+    fn statements(db: &sea_orm::DatabaseConnection) -> Vec<(String, Vec<sea_orm::Value>)> {
+        db.clone()
+            .into_transaction_log()
+            .iter()
+            .flat_map(|t| t.statements())
+            .map(|s| {
+                (
+                    s.sql.clone(),
+                    s.values
+                        .as_ref()
+                        .map(|v| v.iter().cloned().collect())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    /// The bound values of every statement so far (drains the log).
+    fn bound(db: &sea_orm::DatabaseConnection) -> Vec<Vec<sea_orm::Value>> {
+        statements(db)
+            .into_iter()
+            .map(|(_, values)| values)
+            .collect()
+    }
+
+    /// The string values a statement bound.
+    fn strings_of(values: &[sea_orm::Value]) -> Vec<String> {
+        values
+            .iter()
+            .filter_map(|v| match v {
+                sea_orm::Value::String(Some(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The integer values a statement bound.
+    fn ints_of(values: &[sea_orm::Value]) -> Vec<i64> {
+        values
+            .iter()
+            .filter_map(|v| match v {
+                sea_orm::Value::BigInt(Some(n)) => Some(*n),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A directory under the system temp root, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "rushwind-file-service-{}",
+                uuid::Uuid::now_v7().simple()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn text(&self) -> String {
+            self.0.to_string_lossy().to_string()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The local object root as the service sees it: the same constant,
+    /// resolved against the process's drive on Windows.
+    fn storage_root() -> PathBuf {
+        Path::new(STORAGE_ROOT).to_path_buf()
+    }
+
+    /// Every regular file under a directory, recursively.
+    fn files_under(root: &Path) -> Vec<PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, &mut out);
+        out
+    }
+
+    /// Snapshots the local object root and removes, on drop, exactly the
+    /// objects a test identified as its own (the root and its dated
+    /// directories stay; concurrent tests' objects are never touched).
+    struct Sweep {
+        before: Vec<PathBuf>,
+        mine: Vec<PathBuf>,
+    }
+
+    impl Sweep {
+        fn begin() -> Self {
+            Self {
+                before: files_under(&storage_root()),
+                mine: Vec::new(),
+            }
+        }
+
+        /// The one object written since the snapshot whose bytes are the
+        /// given payload.
+        fn object_of(&mut self, payload: &[u8]) -> PathBuf {
+            let hits: Vec<PathBuf> = files_under(&storage_root())
+                .into_iter()
+                .filter(|p| !self.before.contains(p))
+                .filter(|p| std::fs::read(p).map(|b| b == payload).unwrap_or(false))
+                .collect();
+            assert_eq!(hits.len(), 1, "exactly one object carries the payload");
+            self.mine.push(hits[0].clone());
+            hits[0].clone()
+        }
+    }
+
+    impl Drop for Sweep {
+        fn drop(&mut self) {
+            for path in &self.mine {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// An in-process transfer client: the generated client dialing the
+    /// generated server over the service itself (no transport).
+    type Transfer = FileTransferServiceClient<FileTransferServiceServer<FileService>>;
+
+    fn transfer(state: Arc<AppState>) -> Transfer {
+        FileTransferServiceClient::new(FileTransferServiceServer::new(FileService { state }))
+    }
+
+    /// A client-streaming upload request: the payload chunks as
+    /// `HttpBody` messages, the placement and operator headers as
+    /// metadata.
+    fn upload(
+        payload: Vec<Vec<u8>>,
+        headers: &[(&'static str, &'static str)],
+    ) -> Request<tokio_stream::Iter<std::vec::IntoIter<HttpBody>>> {
+        let chunks: Vec<HttpBody> = payload
+            .into_iter()
+            .map(|data| HttpBody {
+                data,
+                ..Default::default()
+            })
+            .collect();
+        let mut request = Request::new(tokio_stream::iter(chunks));
+        for (name, value) in headers {
+            request.metadata_mut().insert(*name, value.parse().unwrap());
+        }
+        request
+    }
+
+    /// A download request for the file id, carrying the caller's tenant.
+    fn download(selector: Option<Selector>, tenant: i64) -> Request<DownloadFileRequest> {
+        let mut request = Request::new(DownloadFileRequest {
+            selector,
+            ..Default::default()
+        });
+        request
+            .metadata_mut()
+            .insert("x-tenant-id", tenant.to_string().parse().unwrap());
+        request
+    }
+
+    /// A response header off the metadata.
+    fn header<'a>(meta: &'a tonic::metadata::MetadataMap, name: &str) -> Option<&'a str> {
+        meta.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    /// The failure of a download call (the streamed Ok type carries no
+    /// Debug, so `unwrap_err` is out).
+    async fn download_err(svc: &FileService, request: Request<DownloadFileRequest>) -> Status {
+        match svc.download_file(request).await {
+            Ok(_) => panic!("the download unexpectedly streamed"),
+            Err(status) => status,
+        }
+    }
+
+    // ── metadata_str / the object-store failure forms ────────────────
+
+    #[test]
+    fn metadata_str_reads_the_header_or_answers_empty() {
+        let mut request = Request::new(());
+        request
+            .metadata_mut()
+            .insert("x-file-name", "a b.pdf".parse().unwrap());
+        assert_eq!(metadata_str(&request, "x-file-name"), "a b.pdf");
+        // An absent header reads as the empty string (the default
+        // placement the upload face relies on).
+        assert_eq!(metadata_str(&request, "x-mime"), "");
+        assert_eq!(metadata_str(&Request::new(()), "x-file-name"), "");
+    }
+
+    #[test]
+    fn minio_failures_take_the_internal_form() {
+        let e = minio_validation(minio::s3::error::ValidationErr::MissingBucketName);
+        assert_eq!(e.code(), tonic::Code::Internal);
+        assert!(
+            e.message()
+                .starts_with("object store validation: MissingBucketName"),
+            "{}",
+            e.message()
+        );
+        let e = minio_status(minio::s3::error::Error::Validation(
+            minio::s3::error::ValidationErr::MissingBucketName,
+        ));
+        assert_eq!(
+            (e.code(), e.message()),
+            (
+                tonic::Code::Internal,
+                "object store: Validation error occurred"
+            )
+        );
+    }
+
+    // ── the metadata CRUD faces ──────────────────────────────────────
+
+    #[tokio::test]
+    async fn list_maps_the_paged_rows_and_their_total() {
+        let state = Script::new()
+            .q([count_row(2)])
+            .q([file_row(1), file_row(2)])
+            .state();
+        let svc = svc_of(&state);
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 2);
+        assert_eq!(resp.items.len(), 2);
+        let item = &resp.items[0];
+        assert_eq!(item.id, Some(1));
+        // The stored provider label maps back onto the proto enum; the
+        // size widens to u64 with its label beside it.
+        assert_eq!(item.provider, Some(storagev1::OssProvider::Local as i32));
+        assert_eq!(item.size, Some(1536));
+        assert_eq!(item.size_format.as_deref(), Some("1.5KB"));
+        assert_eq!(item.file_guid.as_deref(), Some("guid-1"));
+        assert_eq!(item.extension.as_deref(), Some("pdf"));
+        assert_eq!(item.tenant_id, Some(3));
+        assert_eq!(item.created_by, Some(7));
+        assert_eq!(item.created_at.map(|t| t.seconds), Some(1_700_000_000));
+        // The count precedes the page select.
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("COUNT(*)"), "{}", log[0]);
+        assert!(log[1].contains(r#"FROM "files""#), "{}", log[1]);
+        // A failing page answers Internal.
+        let svc = svc_of(&Script::new().q_err(db_err()).state());
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn count_reads_the_aggregate() {
+        let svc = svc_of(&Script::new().q([count_row(7)]).state());
+        let resp = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.count, 7);
+        // The aggregate failing answers Internal.
+        let svc = svc_of(&Script::new().q_err(db_err()).state());
+        let err = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn file_proto_leaves_unmapped_provider_labels_nil() {
+        let mut aws = file_row(3);
+        aws.provider = Some("AWS".into());
+        let mut odd = file_row(4);
+        odd.provider = Some("BOGUS".into());
+        odd.size = None;
+        odd.updated_at = Some(at(1_700_000_001));
+        let mut bare = file_row(5);
+        bare.provider = None;
+        let svc = svc_of(&Script::new().q([count_row(3)]).q([aws, odd, bare]).state());
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        let providers: Vec<Option<i32>> = resp.items.iter().map(|i| i.provider).collect();
+        assert_eq!(
+            providers,
+            [Some(storagev1::OssProvider::Aws as i32), None, None]
+        );
+        // An unmapped label still maps the rest of the row.
+        assert_eq!(resp.items[1].size, None);
+        assert_eq!(resp.items[1].bucket_name, None);
+        assert_eq!(
+            resp.items[1].updated_at.map(|t| t.seconds),
+            Some(1_700_000_001)
+        );
+        assert_eq!(
+            resp.items[2].link_url.as_deref(),
+            Some("/admin/v1/file/download?fileGuid=guid")
+        );
+    }
+
+    #[tokio::test]
+    async fn get_requires_the_id_discriminator_and_maps_the_row() {
+        let req = |q: Option<GetBy>| {
+            Request::new(storagev1::GetFileRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let svc = svc_of(&Script::new().q([file_row(5)]).state());
+        let got = svc.get(req(Some(GetBy::Id(5)))).await.unwrap().into_inner();
+        assert_eq!(got.id, Some(5));
+        assert_eq!(
+            got.file_directory.as_deref(),
+            Some("/tmp/rushwind-cms-files/20260102")
+        );
+        // No discriminator: a bad request.
+        let svc = svc_of(&state_bare());
+        let err = svc.get(req(None)).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        // A miss is the not-found answer; a failing lookup answers Internal.
+        let svc = svc_of(&Script::new().none().state());
+        let err = svc.get(req(Some(GetBy::Id(9)))).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let svc = svc_of(&Script::new().q_err(db_err()).state());
+        let err = svc.get(req(Some(GetBy::Id(9)))).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn create_inserts_the_metadata_and_requires_the_data() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create(Request::new(CreateFileRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        // The insert answers through RETURNING (the PostgreSQL dialect);
+        // the provider enum lands as its name and the size carries its
+        // derived label.
+        let state = Script::new().q([file_row(9)]).state();
+        let svc = svc_of(&state);
+        let created = svc
+            .create(Request::new(CreateFileRequest {
+                data: Some(storagev1::File {
+                    provider: Some(storagev1::OssProvider::Local as i32),
+                    size: Some(1536),
+                    file_name: Some("a.pdf".into()),
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(created.id, Some(9));
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 1);
+        assert!(
+            stmts[0].0.starts_with("INSERT INTO \"files\""),
+            "{}",
+            stmts[0].0
+        );
+        let strings = strings_of(&stmts[0].1);
+        for want in ["LOCAL", "a.pdf", "1.5KB"] {
+            assert!(
+                strings.contains(&want.to_string()),
+                "{strings:?} lacks {want}"
+            );
+        }
+        assert_eq!(ints_of(&stmts[0].1), [1536]);
+
+        // An out-of-table provider value lands NULL.
+        let state = Script::new().q([file_row(9)]).state();
+        let svc = svc_of(&state);
+        svc.create(Request::new(CreateFileRequest {
+            data: Some(storagev1::File {
+                provider: Some(99),
+                ..Default::default()
+            }),
+        }))
+        .await
+        .unwrap();
+        assert!(!strings_of(&bound(&state.db).remove(0)).contains(&"99".to_string()));
+
+        // A failing insert surfaces as Internal.
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create(Request::new(CreateFileRequest {
+                data: Some(storagev1::File::default()),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn update_patches_each_present_field_and_rederives_the_size_label() {
+        let state = Script::new().q([file_row(4)]).q([file_row(4)]).state();
+        let svc = svc_of(&state);
+        svc.update(Request::new(UpdateFileRequest {
+            id: 4,
+            data: Some(storagev1::File {
+                provider: Some(storagev1::OssProvider::Minio as i32),
+                bucket_name: Some("images".into()),
+                file_directory: Some("dir".into()),
+                file_guid: Some("g".into()),
+                save_file_name: Some("g.png".into()),
+                file_name: Some("pic.png".into()),
+                extension: Some("png".into()),
+                // The size re-derives the formatted label.
+                size: Some(2048),
+                link_url: Some("/x".into()),
+                content_hash: Some("h".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 2);
+        assert!(
+            stmts[0].0.contains(r#"WHERE "files"."id" = $1"#),
+            "{}",
+            stmts[0].0
+        );
+        assert!(stmts[1].0.starts_with("UPDATE \"files\""), "{}", stmts[1].0);
+        let strings = strings_of(&stmts[1].1);
+        for want in [
+            "MINIO", "images", "dir", "g", "g.png", "pic.png", "png", "2KB", "/x", "h",
+        ] {
+            assert!(
+                strings.contains(&want.to_string()),
+                "{strings:?} lacks {want}"
+            );
+        }
+        // The new size and the row id ride as integers.
+        let ints = ints_of(&stmts[1].1);
+        assert!(ints.contains(&2048), "{ints:?}");
+        assert!(ints.contains(&4), "{ints:?}");
+    }
+
+    #[tokio::test]
+    async fn update_follows_the_size_label_switch_and_the_missing_row() {
+        // No size: the explicit label is taken as-is; an out-of-table
+        // provider lands NULL.
+        let state = Script::new().q([file_row(4)]).q([file_row(4)]).state();
+        let svc = svc_of(&state);
+        svc.update(Request::new(UpdateFileRequest {
+            id: 4,
+            data: Some(storagev1::File {
+                provider: Some(99),
+                size_format: Some("big".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let values = bound(&state.db).pop().unwrap();
+        let strings = strings_of(&values);
+        assert!(strings.contains(&"big".to_string()), "{strings:?}");
+        assert!(
+            !strings.iter().any(|s| s == "MINIO" || s == "LOCAL"),
+            "{strings:?}"
+        );
+
+        // No data: the timestamp-only write.
+        let state = Script::new().q([file_row(4)]).q([file_row(4)]).state();
+        let svc = svc_of(&state);
+        svc.update(Request::new(UpdateFileRequest {
+            id: 4,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 2);
+
+        // A missing row is not found.
+        let svc = svc_of(&Script::new().none().state());
+        let err = svc
+            .update(Request::new(UpdateFileRequest {
+                id: 4,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        // The write answering no row (a vanished id) surfaces as Internal.
+        let svc = svc_of(&Script::new().q([file_row(4)]).none().state());
+        let err = svc
+            .update(Request::new(UpdateFileRequest {
+                id: 4,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn delete_removes_the_local_object_with_the_row() {
+        let del = |q: Option<DeleteBy>| Request::new(DeleteFileRequest { query_by: q });
+        // No discriminator: a bad request.
+        let svc = svc_of(&state_bare());
+        let err = svc.delete(del(None)).await.unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+
+        // The local object goes with the row.
+        let dir = TempDir::new();
+        std::fs::write(dir.0.join("4.bin"), b"bytes").unwrap();
+        let mut row = file_row(4);
+        row.file_directory = Some(dir.text());
+        let state = Script::new().q([row]).exec(1).state();
+        let svc = svc_of(&state);
+        svc.delete(del(Some(DeleteBy::Id(4)))).await.unwrap();
+        assert!(!dir.0.join("4.bin").exists());
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].starts_with("SELECT"), "{}", log[0]);
+        assert!(log[1].starts_with("DELETE FROM \"files\""), "{}", log[1]);
+
+        // The object sweep is best-effort: a missing object file still
+        // deletes the row.
+        let state = Script::new().q([file_row(4)]).exec(0).state();
+        let svc = svc_of(&state);
+        svc.delete(del(Some(DeleteBy::Id(4)))).await.unwrap();
+        assert!(sql_log(&state.db)[1].starts_with("DELETE FROM \"files\""));
+
+        // The delete failing answers Internal.
+        let svc = svc_of(&state_bare());
+        let err = svc.delete(del(Some(DeleteBy::Id(4)))).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn delete_skips_the_object_sweep_without_a_store_or_a_lookup() {
+        let del = || {
+            Request::new(DeleteFileRequest {
+                query_by: Some(DeleteBy::Id(4)),
+            })
+        };
+        // A MINIO row with no configured store: the object is left alone
+        // and the row still goes.
+        let state = Script::new().q([minio_row(4)]).exec(1).state();
+        let svc = svc_of(&state);
+        svc.delete(del()).await.unwrap();
+        assert_eq!(sql_log(&state.db).len(), 2);
+        // A failed lookup skips the sweep altogether and still deletes.
+        let state = Script::new().q_err(db_err()).exec(1).state();
+        let svc = svc_of(&state);
+        svc.delete(del()).await.unwrap();
+        assert!(sql_log(&state.db)[1].starts_with("DELETE FROM \"files\""));
+    }
+
+    // ── get_object / download_file ───────────────────────────────────
+
+    #[tokio::test]
+    async fn get_object_reads_the_local_disk_and_refuses_a_minio_row_without_a_store() {
+        let dir = TempDir::new();
+        std::fs::write(dir.0.join("4.bin"), b"payload").unwrap();
+        let mut row = file_row(4);
+        row.file_directory = Some(dir.text());
+        let svc = svc_of(&Script::new().q([row.clone()]).state());
+        let (got, bytes) = svc.get_object(4).await.unwrap();
+        assert_eq!(got.id, 4);
+        assert_eq!(bytes, b"payload".to_vec());
+
+        // The object bytes missing on disk is a not-found answer.
+        row.save_file_name = Some("gone.bin".into());
+        let svc = svc_of(&Script::new().q([row]).state());
+        let err = svc.get_object(4).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "object bytes missing")
+        );
+        // A missing row is not found; a failing lookup answers Internal.
+        let svc = svc_of(&Script::new().none().state());
+        let err = svc.get_object(4).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let svc = svc_of(&Script::new().q_err(db_err()).state());
+        let err = svc.get_object(4).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        // A MINIO row needs the configured store.
+        let svc = svc_of(&Script::new().q([minio_row(4)]).state());
+        let err = svc.get_object(4).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::Internal, "object store not configured")
+        );
+    }
+
+    #[tokio::test]
+    async fn download_file_streams_the_object_with_its_content_type_and_display_name() {
+        let dir = TempDir::new();
+        std::fs::write(dir.0.join("4.bin"), b"%PDF-1.4").unwrap();
+        let mut row = file_row(4);
+        row.file_directory = Some(dir.text());
+
+        // One HttpBody frame: the stored extension decides the content
+        // type; the display name rides the response metadata.
+        let svc = svc_of(&Script::new().q([row.clone()]).state());
+        let resp = svc
+            .download_file(download(Some(Selector::FileId(4)), 3))
+            .await
+            .unwrap();
+        assert_eq!(header(resp.metadata(), "x-file-name"), Some("report.pdf"));
+        let chunks = resp.into_inner().collect::<Vec<_>>().await;
+        assert_eq!(chunks.len(), 1);
+        let body = chunks[0].as_ref().unwrap();
+        assert_eq!(body.content_type, "application/pdf");
+        assert_eq!(body.data, b"%PDF-1.4".to_vec());
+        assert!(body.extensions.is_empty());
+
+        // The extension match folds case; a tenant-less caller reads as
+        // tenant 0.
+        row.extension = Some("PNG".into());
+        row.tenant_id = Some(0);
+        let svc = svc_of(&Script::new().q([row.clone()]).state());
+        let resp = svc
+            .download_file(download(Some(Selector::FileId(4)), 0))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.into_inner()
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .content_type,
+            "image/png"
+        );
+
+        // A display name outside the ASCII alphabet: tonic's metadata
+        // check accepts or drops it depending on encoding; either way
+        // the bytes still stream.
+        row.file_name = Some("报告.pdf".into());
+        let svc = svc_of(&Script::new().q([row]).state());
+        let resp = svc
+            .download_file(download(Some(Selector::FileId(4)), 0))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.into_inner().next().await.unwrap().unwrap().data,
+            b"%PDF-1.4".to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn download_file_gates_the_selector_the_lookup_and_the_tenant() {
+        // No file id: a bad request (the object and url selectors are
+        // not served here).
+        let svc = svc_of(&state_bare());
+        let selectors = [
+            None,
+            Some(Selector::StorageObject(storagev1::StorageObject::default())),
+            Some(Selector::DownloadUrl("http://x".into())),
+        ];
+        for selector in selectors {
+            let err = download_err(&svc, download(selector, 0)).await;
+            assert_eq!(
+                (err.code(), err.message()),
+                (tonic::Code::InvalidArgument, "file_id required")
+            );
+        }
+        // A missing row is not found; a failing lookup answers Internal.
+        let svc = svc_of(&Script::new().none().state());
+        let err = download_err(&svc, download(Some(Selector::FileId(4)), 3)).await;
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let svc = svc_of(&Script::new().q_err(db_err()).state());
+        let err = download_err(&svc, download(Some(Selector::FileId(4)), 3)).await;
+        assert_eq!(err.code(), tonic::Code::Internal);
+        // The tenant ownership gate: a foreign tenant (and the tenant-less
+        // caller reading as tenant 0) is refused the tenant 3 row.
+        let dir = TempDir::new();
+        std::fs::write(dir.0.join("4.bin"), b"%PDF-1.4").unwrap();
+        let mut owned = file_row(4);
+        owned.file_directory = Some(dir.text());
+        for tenant in [7, 0] {
+            let svc = svc_of(&Script::new().q([owned.clone()]).state());
+            let err = download_err(&svc, download(Some(Selector::FileId(4)), tenant)).await;
+            assert_eq!(
+                (err.code(), err.message()),
+                (
+                    tonic::Code::PermissionDenied,
+                    "forbidden: file does not belong to caller's tenant"
+                )
+            );
+        }
+        // A row of no tenant reads as tenant 0.
+        let mut orphan = owned;
+        orphan.tenant_id = None;
+        let svc = svc_of(&Script::new().q([orphan]).state());
+        let err = download_err(&svc, download(Some(Selector::FileId(4)), 3)).await;
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    // ── put / upload_stream ──────────────────────────────────────────
+
+    #[tokio::test]
+    async fn put_writes_the_local_object_then_the_metadata_row() {
+        let mut sweep = Sweep::begin();
+        let payload = b"%PDF-1.4 local-object";
+        let state = Script::new().q([file_row(9)]).state();
+        let svc = svc_of(&state);
+        let row = svc
+            .put(7, 3, "a b.pdf", "application/pdf", "", "", payload.to_vec())
+            .await
+            .unwrap();
+        // The row is the insert's RETURNING answer.
+        assert_eq!(row.id, 9);
+        // The object landed in the dated directory of the local root,
+        // named after a fresh guid and the source name's extension.
+        let object = sweep.object_of(payload);
+        let name = object.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.ends_with(".pdf"), "{name}");
+        assert_eq!(
+            object.parent().unwrap().parent(),
+            Some(storage_root().as_path())
+        );
+        // The metadata insert carries the derived fields.
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 1, "{stmts:?}");
+        assert!(
+            stmts[0].0.starts_with("INSERT INTO \"files\""),
+            "{}",
+            stmts[0].0
+        );
+        let values = &stmts[0].1;
+        let strings = strings_of(values);
+        let guid = name.trim_end_matches(".pdf").to_string();
+        let directory = object.parent().unwrap().to_string_lossy().to_string();
+        for want in [
+            "LOCAL",
+            guid.as_str(),
+            name.as_str(),
+            "a b.pdf",
+            "pdf",
+            format!("{}B", payload.len()).as_str(),
+            format!("/admin/v1/file/download?fileGuid={guid}").as_str(),
+            format!("{:x}", sha2::Sha256::digest(payload)).as_str(),
+            directory.as_str(),
+        ] {
+            assert!(
+                strings.contains(&want.to_string()),
+                "{strings:?} lacks {want}"
+            );
+        }
+        // The size, the tenant, and the uploader ride as integers; the
+        // local store records no bucket.
+        assert_eq!(ints_of(values), [7, 3, payload.len() as i64]);
+        assert!(values.contains(&sea_orm::Value::String(None)), "{values:?}");
+
+        // The metadata insert failing surfaces as Internal (the object
+        // is already stored by then).
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .put(7, 3, "x.pdf", "", "", "", b"second-object".to_vec())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        sweep.object_of(b"second-object");
+    }
+
+    #[tokio::test]
+    async fn upload_streams_the_chunks_into_the_store_and_stamps_the_response_metadata() {
+        let mut sweep = Sweep::begin();
+        // A local row: the storage path is the directory/name join.
+        let state = Script::new().q([file_row(9)]).state();
+        let mut client = transfer(Arc::clone(&state));
+        let resp = client
+            .put_upload_file(upload(
+                vec![b"%PDF".to_vec(), b"-1.4".to_vec()],
+                &[
+                    ("x-user-id", "7"),
+                    ("x-tenant-id", "3"),
+                    ("x-file-name", "a b.pdf"),
+                    ("x-mime", "application/pdf"),
+                ],
+            ))
+            .await
+            .unwrap();
+        let meta = resp.metadata();
+        assert_eq!(header(meta, "x-file-id"), Some("9"));
+        assert_eq!(header(meta, "x-file-size"), Some("1536"));
+        assert_eq!(
+            header(meta, "x-file-path"),
+            Some("/tmp/rushwind-cms-files/20260102/9.bin")
+        );
+        assert_eq!(
+            resp.get_ref().object_name.as_deref(),
+            Some("/admin/v1/file/download?fileGuid=guid")
+        );
+        // The chunks concatenated into one object.
+        let object = sweep.object_of(b"%PDF-1.4");
+        assert!(object
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".pdf"));
+        // The metadata insert records the size, the tenant, and the
+        // operator off the headers, and the display name off its own.
+        let values = bound(&state.db).remove(0);
+        assert_eq!(ints_of(&values), [7, 3, 8]);
+        assert!(strings_of(&values).contains(&"a b.pdf".to_string()));
+
+        // A MINIO row: the storage path is the bucket/key join over a
+        // blank host, and no size means no size header.
+        let state = Script::new().q([minio_row(10)]).state();
+        let mut client = transfer(state);
+        let resp = client
+            .post_upload_file(upload(
+                vec![b"zip".to_vec()],
+                &[("x-user-id", "7"), ("x-mime", "application/zip")],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            header(resp.metadata(), "x-file-path"),
+            Some("/images/dir/obj.png")
+        );
+        assert_eq!(header(resp.metadata(), "x-file-size"), None);
+        assert_eq!(header(resp.metadata(), "x-file-id"), Some("10"));
+        assert_eq!(
+            resp.get_ref().object_name.as_deref(),
+            Some("http://host/images/dir/obj.png")
+        );
+        sweep.object_of(b"zip");
+    }
+
+    #[tokio::test]
+    async fn upload_streams_require_the_operator_and_a_payload() {
+        // No operator identity: refused before the stream is read.
+        let state = state_bare();
+        let mut client = transfer(Arc::clone(&state));
+        let err = client
+            .put_upload_file(upload(vec![b"x".to_vec()], &[]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::Unauthenticated, "user identity required")
+        );
+        // An operator of 0 reads as anonymous too.
+        let err = client
+            .put_upload_file(upload(vec![b"x".to_vec()], &[("x-user-id", "0")]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        // An empty stream — no chunks at all, or only empty chunks — is
+        // a bad request.
+        let err = client
+            .put_upload_file(upload(vec![], &[("x-user-id", "7")]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "empty payload")
+        );
+        let err = client
+            .post_upload_file(upload(vec![Vec::new()], &[("x-user-id", "7")]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "empty payload");
+        assert!(sql_log(&state.db).is_empty());
+        // A failing chunk surfaces as the stream's own status (the
+        // decoder refuses an oversized message).
+        let err = client
+            .put_upload_file(upload(
+                vec![b"ok".to_vec(), vec![0u8; 4 * 1024 * 1024 + 1]],
+                &[("x-user-id", "7")],
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::OutOfRange);
+        assert!(sql_log(&state.db).is_empty());
+    }
+}

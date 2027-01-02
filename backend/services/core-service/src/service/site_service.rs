@@ -334,3 +334,315 @@ mod tests {
         assert_eq!(site_status_num(None), None);
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use proto::proto::pagination::PagingRequest;
+    use sitev1::delete_site_request::QueryBy as DeleteBy;
+    use sitev1::site_service_server::SiteService as _;
+    use sitev1::{
+        CreateSiteRequest, DeleteSiteRequest, GetSiteByDomainRequest, GetSiteRequest, Site,
+        UpdateSiteRequest,
+    };
+
+    /// A site row; `alternate_domains` and `status` are the columns the
+    /// create face writes.
+    fn site(alternate_domains: Option<sea_orm::JsonValue>, status: Option<&str>) -> sites::Model {
+        sites::Model {
+            id: 5,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(2),
+            name: Some("主站".into()),
+            slug: Some("main".into()),
+            domain: Some("example.com".into()),
+            alternate_domains,
+            is_default: Some(true),
+            status: status.map(str::to_string),
+            default_locale: Some("zh-CN".into()),
+            template: None,
+            theme: None,
+        }
+    }
+
+    fn svc_of(state: &Arc<AppState>) -> SiteService {
+        SiteService {
+            state: Arc::clone(state),
+        }
+    }
+
+    /// The statements executed so far as (sql, bound values), in order —
+    /// drains the log.
+    fn statements(db: &sea_orm::DatabaseConnection) -> Vec<(String, Vec<sea_orm::Value>)> {
+        db.clone()
+            .into_transaction_log()
+            .iter()
+            .flat_map(|t| t.statements())
+            .map(|s| {
+                (
+                    s.sql.to_string(),
+                    s.values.clone().map(|v| v.0).unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    fn has_string(values: &[sea_orm::Value], pred: impl Fn(&str) -> bool) -> bool {
+        values.iter().any(|v| match v {
+            sea_orm::Value::String(Some(s)) => pred(s),
+            _ => false,
+        })
+    }
+
+    #[tokio::test]
+    async fn list_and_get_read_the_rows() {
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([site(None, Some("SITE_STATUS_ACTIVE"))])
+            .state();
+        let resp = svc_of(&state)
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((resp.items.len(), resp.total), (1, 1));
+        assert_eq!(resp.items[0].id, Some(5));
+        assert_eq!(sql_log(&state.db).len(), 2, "count then page");
+        let err = svc_of(&Script::new().q([count_row(1)]).q_err(db_err()).state())
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let state = Script::new().q([site(None, None)]).state();
+        let got = svc_of(&state)
+            .get(Request::new(GetSiteRequest {
+                id: 5,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(5));
+        assert!(sql_log(&state.db)[0].contains(r#""sites"."id" = $1"#));
+        let err = svc_of(&Script::new().none().state())
+            .get(Request::new(GetSiteRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "sites not found")
+        );
+        let err = svc_of(&state_bare())
+            .get(Request::new(GetSiteRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_site_by_domain_matches_the_exact_domain() {
+        let req = Request::new(GetSiteByDomainRequest {
+            domain: "example.com".into(),
+            ..Default::default()
+        });
+        let state = Script::new().q([site(None, None)]).state();
+        let got = svc_of(&state)
+            .get_site_by_domain(req)
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.domain.as_deref(), Some("example.com"));
+        assert!(
+            sql_log(&state.db)[0].contains(r#""sites"."domain" = $1"#),
+            "the lookup rides the domain column"
+        );
+        let err = svc_of(&Script::new().none().state())
+            .get_site_by_domain(Request::new(GetSiteByDomainRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!((err.code(), err.message()), (tonic::Code::NotFound, "site"));
+        let err = svc_of(&state_bare())
+            .get_site_by_domain(Request::new(GetSiteByDomainRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn create_inserts_the_active_site() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create(Request::new(CreateSiteRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        let state = Script::new()
+            .q([site(
+                Some(serde_json::json!(["a.com"])),
+                Some("SITE_STATUS_ACTIVE"),
+            )])
+            .state();
+        let created = svc_of(&state)
+            .create(Request::new(CreateSiteRequest {
+                data: Some(Site {
+                    name: Some("主站".into()),
+                    slug: Some("main".into()),
+                    domain: Some("example.com".into()),
+                    alternate_domains: vec!["a.com".into()],
+                    is_default: Some(true),
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(created.id, Some(5));
+        assert_eq!(created.alternate_domains, ["a.com"]);
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 1);
+        assert!(
+            stmts[0].0.starts_with("INSERT INTO \"sites\""),
+            "{}",
+            stmts[0].0
+        );
+        // The reference's default status is the active enum name.
+        assert!(
+            has_string(&stmts[0].1, |s| s == "SITE_STATUS_ACTIVE"),
+            "{:?}",
+            stmts[0].1
+        );
+        // An empty alternate list inserts fine as well (stored as NULL).
+        let state = Script::new().q([site(None, None)]).state();
+        svc_of(&state)
+            .create(Request::new(CreateSiteRequest {
+                data: Some(Site::default()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 1);
+        // A failing insert surfaces as Internal.
+        let err = svc
+            .create(Request::new(CreateSiteRequest {
+                data: Some(Site::default()),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn update_patches_every_present_field() {
+        let svc = svc_of(&Script::new().none().state());
+        let err = svc
+            .update(Request::new(UpdateSiteRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!((err.code(), err.message()), (tonic::Code::NotFound, "site"));
+
+        let state = Script::new()
+            .q([site(None, None)])
+            .q([site(None, None)])
+            .state();
+        let updated = svc_of(&state)
+            .update(Request::new(UpdateSiteRequest {
+                id: 5,
+                data: Some(Site {
+                    name: Some("新站".into()),
+                    slug: Some("new".into()),
+                    domain: Some("new.example.com".into()),
+                    default_locale: Some("en".into()),
+                    template: Some("t".into()),
+                    theme: Some("dark".into()),
+                    is_default: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(updated.id, Some(5));
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 2);
+        assert!(stmts[1].0.starts_with("UPDATE \"sites\""), "{}", stmts[1].0);
+        for column in [
+            "\"name\" = ",
+            "\"slug\" = ",
+            "\"domain\" = ",
+            "\"default_locale\" = ",
+            "\"template\" = ",
+            "\"theme\" = ",
+            "\"is_default\" = ",
+            "\"updated_at\" = ",
+        ] {
+            assert!(
+                stmts[1].0.contains(column),
+                "{column:?} missing from {}",
+                stmts[1].0
+            );
+        }
+        // The alternate-domain list and the status are not patchable here.
+        for column in ["\"alternate_domains\" = ", "\"status\" = "] {
+            assert!(
+                !stmts[1].0.contains(column),
+                "{column:?} unexpected in {}",
+                stmts[1].0
+            );
+        }
+        // No data: the timestamp-only write.
+        let state = Script::new()
+            .q([site(None, None)])
+            .q([site(None, None)])
+            .state();
+        svc_of(&state)
+            .update(Request::new(UpdateSiteRequest {
+                id: 5,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 2);
+        // A failing write surfaces as Internal.
+        let err = svc_of(&Script::new().q([site(None, None)]).state())
+            .update(Request::new(UpdateSiteRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn delete_requires_the_id_discriminator() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .delete(Request::new(DeleteSiteRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        let state = Script::new().exec(1).state();
+        svc_of(&state)
+            .delete(Request::new(DeleteSiteRequest {
+                query_by: Some(DeleteBy::Id(5)),
+            }))
+            .await
+            .unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sites\""));
+        let err = svc
+            .delete(Request::new(DeleteSiteRequest {
+                query_by: Some(DeleteBy::Id(5)),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

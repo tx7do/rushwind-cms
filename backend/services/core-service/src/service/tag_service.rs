@@ -373,3 +373,483 @@ pub(crate) async fn upsert_tag_translation_row(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{
+        count_row, db_err, sql_log, state_bare, tag, tag_translation, Script,
+    };
+    use contentv1::delete_tag_request::QueryBy as DeleteBy;
+    use contentv1::delete_tag_translation_request::QueryBy as DeleteTranslationBy;
+    use contentv1::get_tag_request::QueryBy;
+    use contentv1::tag_service_server::TagService as _;
+    use contentv1::{
+        CreateTagRequest, CreateTagTranslationRequest, DeleteTagRequest,
+        DeleteTagTranslationRequest, GetTagRequest, TagTranslation, TagTranslationExistsRequest,
+        UpdateTagRequest, UpdateTagTranslationRequest,
+    };
+    use proto::proto::pagination::PagingRequest;
+
+    fn svc_of(state: &Arc<AppState>) -> TagService {
+        TagService {
+            state: Arc::clone(state),
+        }
+    }
+
+    fn translation(lang: &str) -> TagTranslation {
+        TagTranslation {
+            language_code: Some(lang.into()),
+            name: Some("Rust".into()),
+            slug: Some("rust".into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn list_joins_the_translations_per_row() {
+        let state = Script::new()
+            .q([count_row(2)])
+            .q([tag(1), tag(2)])
+            .q([tag_translation(10, 1)])
+            .none()
+            .state();
+        let svc = svc_of(&state);
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 2);
+        let (first, second) = (&resp.items[0], &resp.items[1]);
+        assert_eq!(first.status, Some(1));
+        assert_eq!(first.post_count, Some(0));
+        assert_eq!(first.translations.len(), 1);
+        assert_eq!(first.available_languages, ["zh-CN"]);
+        assert!(second.translations.is_empty());
+        // The translations load per row, after the page.
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 4);
+        assert!(log[2].contains("\"tag_translations\""), "{}", log[2]);
+        // The page query failing answers Internal.
+        let svc = svc_of(&Script::new().q_err(db_err()).state());
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_loads_the_row_and_its_translations() {
+        let req = |q: Option<QueryBy>| {
+            Request::new(GetTagRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let svc = svc_of(
+            &Script::new()
+                .q([tag(5)])
+                .q([tag_translation(1, 5)])
+                .state(),
+        );
+        let got = svc.get(req(Some(QueryBy::Id(5)))).await.unwrap().into_inner();
+        assert_eq!(got.id, Some(5));
+        assert_eq!(got.code.as_deref(), Some("tag-5"));
+        assert_eq!(got.translations[0].name.as_deref(), Some("标签"));
+
+        let svc = svc_of(&state_bare());
+        let err = svc.get(req(None)).await.unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+        let svc = svc_of(&Script::new().none().state());
+        let err = svc.get(req(Some(QueryBy::Id(5)))).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn create_writes_the_row_then_each_translation() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create(Request::new(CreateTagRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        // The stored status is the enum NAME of the proto value; an
+        // unknown ordinal stores NULL without failing.
+        let state = Script::new()
+            .q([tag(9)])
+            .q([tag_translation(1, 9)])
+            .none()
+            .state();
+        let svc = svc_of(&state);
+        let created = svc
+            .create(Request::new(CreateTagRequest {
+                data: Some(contentv1::Tag {
+                    status: Some(2),
+                    color: Some("#00ff00".into()),
+                    translations: vec![translation("en")],
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(created.id, Some(9));
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 3);
+        assert!(log[0].starts_with("INSERT INTO \"tags\""), "{}", log[0]);
+        assert!(
+            log[1].starts_with("INSERT INTO \"tag_translations\""),
+            "{}",
+            log[1]
+        );
+        let svc = svc_of(&Script::new().q([tag(9)]).none().state());
+        svc.create(Request::new(CreateTagRequest {
+            data: Some(contentv1::Tag {
+                status: Some(77),
+                ..Default::default()
+            }),
+        }))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_patches_and_upserts_the_embedded_translations() {
+        let mut written = tag(4);
+        written.sort_order = Some(8);
+        let state = Script::new()
+            .q([tag(4)])
+            .q([written])
+            .q([tag_translation(1, 4)])
+            .q([tag_translation(1, 4)])
+            .none()
+            .q([tag_translation(2, 4)])
+            .q([tag_translation(1, 4)])
+            .state();
+        let svc = svc_of(&state);
+        let updated = svc
+            .update(Request::new(UpdateTagRequest {
+                id: 4,
+                data: Some(contentv1::Tag {
+                    status: Some(2),
+                    sort_order: Some(8),
+                    color: Some("#0000ff".into()),
+                    is_featured: Some(true),
+                    // An existing language updates in place; a new one
+                    // inserts; an empty language is skipped.
+                    translations: vec![translation("zh-CN"), translation(""), translation("en")],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(updated.sort_order, Some(8));
+        let log = sql_log(&state.db);
+        // find, update, then per translation (find + write), then the reload.
+        assert_eq!(log.len(), 7);
+        assert!(log[1].starts_with("UPDATE \"tags\""), "{}", log[1]);
+        assert!(
+            log[2].contains(r#"WHERE "tag_translations"."tag_id" = $1"#),
+            "{}",
+            log[2]
+        );
+        assert!(
+            log[3].starts_with("UPDATE \"tag_translations\""),
+            "{}",
+            log[3]
+        );
+        assert!(
+            log[5].starts_with("INSERT INTO \"tag_translations\""),
+            "{}",
+            log[5]
+        );
+        assert!(log[6].starts_with("SELECT"), "{}", log[6]);
+
+        // No data: the timestamp-only write, no translation pass.
+        let state = Script::new()
+            .q([tag(4)])
+            .q([tag(4)])
+            .none()
+            .state();
+        svc_of(&state)
+            .update(Request::new(UpdateTagRequest {
+                id: 4,
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        // A missing row is not found.
+        let svc = svc_of(&Script::new().none().state());
+        let err = svc
+            .update(Request::new(UpdateTagRequest {
+                id: 4,
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn delete_requires_the_id_discriminator() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .delete(Request::new(DeleteTagRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+
+        let state = Script::new().exec(1).state();
+        let svc = svc_of(&state);
+        svc.delete(Request::new(DeleteTagRequest {
+            query_by: Some(DeleteBy::Id(4)),
+        }))
+        .await
+        .unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"tags\""));
+        // The statement failing surfaces as Internal.
+        let err = svc_of(&state_bare())
+            .delete(Request::new(DeleteTagRequest {
+                query_by: Some(DeleteBy::Id(4)),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn translation_faces_count_get_and_write() {
+        // exists: the (tag, language) count decides.
+        let svc = svc_of(&Script::new().q([count_row(0)]).state());
+        let resp = svc
+            .translation_exists(Request::new(TagTranslationExistsRequest {
+                tag_id: 4,
+                language_code: "en".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!resp.exists);
+        let svc = svc_of(&Script::new().q([count_row(1)]).state());
+        assert!(svc
+            .translation_exists(Request::new(TagTranslationExistsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner()
+            .exists);
+
+        // get: a hit maps; a miss answers the empty message (a code query
+        // degrades to id 0).
+        let svc = svc_of(&Script::new().q([tag_translation(3, 4)]).state());
+        let got = svc
+            .get_translation(Request::new(GetTagRequest {
+                query_by: Some(QueryBy::Id(4)),
+                locale: Some("zh-CN".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(3));
+        assert_eq!(got.name.as_deref(), Some("标签"));
+        let svc = svc_of(&Script::new().none().state());
+        let got = svc
+            .get_translation(Request::new(GetTagRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got, TagTranslation::default());
+
+        // create: the data, the language code, and the main id are all
+        // mandatory; the happy path writes one row.
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create_translation(Request::new(CreateTagTranslationRequest {
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create_translation(Request::new(CreateTagTranslationRequest {
+                tag_id: 4,
+                data: Some(translation("")),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "language code is required");
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create_translation(Request::new(CreateTagTranslationRequest {
+                data: Some(translation("en")),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "post id is required");
+        let svc = svc_of(&Script::new().q([tag_translation(9, 4)]).state());
+        let created = svc
+            .create_translation(Request::new(CreateTagTranslationRequest {
+                tag_id: 4,
+                data: Some(translation("en")),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(created.id, Some(9));
+    }
+
+    #[tokio::test]
+    async fn translation_update_follows_the_allow_missing_switch() {
+        let update = |allow_missing: bool| {
+            Request::new(UpdateTagTranslationRequest {
+                id: 3,
+                allow_missing: Some(allow_missing),
+                data: Some(TagTranslation {
+                    tag_id: Some(4),
+                    ..translation("zh-CN")
+                }),
+                ..Default::default()
+            })
+        };
+        // The guards.
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .update_translation(Request::new(UpdateTagTranslationRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .update_translation(Request::new(UpdateTagTranslationRequest {
+                data: Some(translation("")),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "language code is required");
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .update_translation(Request::new(UpdateTagTranslationRequest {
+                data: Some(translation("en")),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "post id is required");
+
+        // Missing translation without the switch: not found; with it: an
+        // insert.
+        let svc = svc_of(&Script::new().q([count_row(0)]).state());
+        let err = svc
+            .update_translation(update(false))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let svc = svc_of(&Script::new().q([count_row(0)]).q([tag_translation(3, 4)]).state());
+        let got = svc
+            .update_translation(update(true))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(3));
+
+        // Present: the row by id updates; a vanished id is not found.
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([tag_translation(3, 4)])
+            .q([tag_translation(3, 4)])
+            .state();
+        let svc = svc_of(&state);
+        let got = svc
+            .update_translation(update(false))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(3));
+        assert!(sql_log(&state.db)[2].starts_with("UPDATE \"tag_translations\""));
+        let svc = svc_of(&Script::new().q([count_row(1)]).none().state());
+        let err = svc
+            .update_translation(update(false))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn translation_delete_validates_the_query_forms() {
+        let del = |q: Option<DeleteTranslationBy>| {
+            Request::new(DeleteTagTranslationRequest { query_by: q })
+        };
+        let svc = svc_of(&state_bare());
+        let err = svc.delete_translation(del(None)).await.unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+        let err = svc_of(&state_bare())
+            .delete_translation(del(Some(DeleteTranslationBy::Id(0))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "id must be greater than 0");
+        let err = svc_of(&state_bare())
+            .delete_translation(del(Some(DeleteTranslationBy::Identifier(
+                contentv1::TagTranslationIdentifier {
+                    tag_id: 0,
+                    language_code: "en".into(),
+                },
+            ))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "tag id must be greater than 0");
+        let err = svc_of(&state_bare())
+            .delete_translation(del(Some(DeleteTranslationBy::Identifier(
+                contentv1::TagTranslationIdentifier {
+                    tag_id: 4,
+                    language_code: "".into(),
+                },
+            ))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "language code is required");
+
+        // Both modes delete.
+        let state = Script::new().exec(1).exec(1).state();
+        svc_of(&state)
+            .delete_translation(del(Some(DeleteTranslationBy::Id(3))))
+            .await
+            .unwrap();
+        svc_of(&state)
+            .delete_translation(del(Some(DeleteTranslationBy::Identifier(
+                contentv1::TagTranslationIdentifier {
+                    tag_id: 4,
+                    language_code: "en".into(),
+                },
+            ))))
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert!(
+            log[0].starts_with("DELETE FROM \"tag_translations\""),
+            "{}",
+            log[0]
+        );
+        assert!(
+            log[1].starts_with("DELETE FROM \"tag_translations\""),
+            "{}",
+            log[1]
+        );
+        // A delete with nothing queued surfaces as Internal.
+        let err = svc_of(&state_bare())
+            .delete_translation(del(Some(DeleteTranslationBy::Id(3))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

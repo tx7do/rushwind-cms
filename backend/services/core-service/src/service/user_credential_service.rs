@@ -208,6 +208,537 @@ impl UserCredentialService for UserCredentialServiceImpl {
 }
 
 #[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use authv1::delete_user_credential_request::QueryBy as DeleteBy;
+    use authv1::get_user_credential_request::QueryBy as GetBy;
+    // The service trait is already in scope through the parent module.
+    use authv1::{
+        ChangeCredentialRequest, CreateUserCredentialRequest, DeleteUserCredentialRequest,
+        GetUserCredentialByIdentifierRequest, GetUserCredentialRequest, ResetCredentialRequest,
+        UpdateUserCredentialRequest, VerifyCredentialRequest,
+    };
+    use proto::proto::pagination::PagingRequest;
+
+    /// A verbatim API_KEY row — the paths without bcrypt.
+    fn row() -> store::entities::sys_user_credentials::Model {
+        store::entities::sys_user_credentials::Model {
+            id: 9,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            tenant_id: Some(3),
+            user_id: Some(42),
+            identity_type: Some("USERNAME".into()),
+            identifier: Some("alice".into()),
+            credential_type: Some("API_KEY".into()),
+            credential: Some("k-123".into()),
+            is_primary: Some(true),
+            status: Some("ENABLED".into()),
+            extra_info: None,
+            provider: None,
+            provider_account_id: None,
+            activate_token_hash: None,
+            activate_token_expires_at: None,
+            activate_token_used_at: None,
+            reset_token_hash: None,
+            reset_token_expires_at: None,
+            reset_token_used_at: None,
+        }
+    }
+
+    fn data() -> authv1::UserCredential {
+        authv1::UserCredential {
+            user_id: Some(42),
+            tenant_id: Some(3),
+            identity_type: Some(IdentityType::Username as i32),
+            identifier: Some("alice".into()),
+            credential_type: Some(CredentialType::ApiKey as i32),
+            credential: Some("k-123".into()),
+            is_primary: Some(true),
+            status: Some(CredentialStatus::Enabled as i32),
+            ..Default::default()
+        }
+    }
+
+    fn svc_of(state: &Arc<AppState>) -> UserCredentialServiceImpl {
+        UserCredentialServiceImpl {
+            state: Arc::clone(state),
+        }
+    }
+
+    fn with_headers<T>(
+        mut request: Request<T>,
+        headers: &[(&'static str, &'static str)],
+    ) -> Request<T> {
+        for (name, value) in headers {
+            request.metadata_mut().insert(*name, value.parse().unwrap());
+        }
+        request
+    }
+
+    /// The statements executed so far as (sql, bound values), in order —
+    /// drains the log.
+    fn statements(db: &sea_orm::DatabaseConnection) -> Vec<(String, Vec<sea_orm::Value>)> {
+        db.clone()
+            .into_transaction_log()
+            .iter()
+            .flat_map(|t| t.statements())
+            .map(|s| {
+                (
+                    s.sql.to_string(),
+                    s.values.clone().map(|v| v.0).unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    fn has_string(values: &[sea_orm::Value], pred: impl Fn(&str) -> bool) -> bool {
+        values.iter().any(|v| match v {
+            sea_orm::Value::String(Some(s)) => pred(s),
+            _ => false,
+        })
+    }
+
+    // ── list / get / get_by_identifier ────────────────────────────────
+
+    #[tokio::test]
+    async fn list_and_get_read_the_rows() {
+        let state = Script::new().q([count_row(1)]).q([row()]).state();
+        let resp = svc_of(&state)
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((resp.items.len(), resp.total), (1, 1));
+        assert_eq!(resp.items[0].id, 9);
+        assert_eq!(sql_log(&state.db).len(), 2, "count then page");
+        let err = svc_of(&Script::new().q_err(db_err()).state())
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let req = |q: Option<GetBy>| {
+            Request::new(GetUserCredentialRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let state = Script::new().q([row()]).state();
+        let got = svc_of(&state)
+            .get(req(Some(GetBy::Id(9))))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((got.id, got.identifier.as_deref()), (9, Some("alice")));
+        let err = svc_of(&state_bare()).get(req(None)).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        let err = svc_of(&Script::new().none().state())
+            .get(req(Some(GetBy::Id(9))))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "user credential not found")
+        );
+        let err = svc_of(&state_bare())
+            .get(req(Some(GetBy::Id(9))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_by_identifier_scopes_by_the_forwarded_tenant() {
+        let request = |identity_type: i32, tenant: &'static str| {
+            with_headers(
+                Request::new(GetUserCredentialByIdentifierRequest {
+                    identity_type,
+                    identifier: "alice".into(),
+                }),
+                &[("x-tenant-id", tenant)],
+            )
+        };
+        // A positive tenant scopes the lookup; the identity type number
+        // maps onto its stored name.
+        let state = Script::new().q([row()]).state();
+        let got = svc_of(&state)
+            .get_by_identifier(request(IdentityType::Email as i32, "3"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, 9);
+        let stmts = statements(&state.db);
+        assert!(stmts[0].0.contains("\"tenant_id\" = "), "{}", stmts[0].0);
+        assert!(
+            has_string(&stmts[0].1, |s| s == "EMAIL"),
+            "{:?}",
+            stmts[0].1
+        );
+        // The trusted global stamp leads the operator bag.
+        let req = with_headers(
+            Request::new(GetUserCredentialByIdentifierRequest {
+                identity_type: IdentityType::Phone as i32,
+                identifier: "alice".into(),
+            }),
+            &[("x-md-global-tenant-id", "0"), ("x-tenant-id", "3")],
+        );
+        let state = Script::new().q([row()]).state();
+        svc_of(&state).get_by_identifier(req).await.unwrap();
+        assert!(sql_log(&state.db)[0].contains("\"tenant_id\" = "));
+        // An unknown type number folds onto USERNAME; the platform scope
+        // leaves the tenant column out.
+        let state = Script::new().q([row()]).state();
+        svc_of(&state)
+            .get_by_identifier(request(77, "0"))
+            .await
+            .unwrap();
+        let stmts = statements(&state.db);
+        let where_clause = stmts[0].0.split("WHERE").nth(1).unwrap_or("");
+        assert!(!where_clause.contains("\"tenant_id\""), "{}", stmts[0].0);
+        assert!(
+            has_string(&stmts[0].1, |s| s == "USERNAME"),
+            "{:?}",
+            stmts[0].1
+        );
+        // A miss is not found; a failing lookup is Internal.
+        let err = svc_of(&Script::new().none().state())
+            .get_by_identifier(request(IdentityType::Username as i32, "3"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "user credential not found")
+        );
+        let err = svc_of(&state_bare())
+            .get_by_identifier(request(IdentityType::Username as i32, "3"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── create / update / delete ──────────────────────────────────────
+
+    #[tokio::test]
+    async fn create_update_and_delete_write_through_the_repo() {
+        let err = svc_of(&state_bare())
+            .create(Request::new(CreateUserCredentialRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "invalid parameter")
+        );
+        let state = Script::new().q([row()]).state();
+        svc_of(&state)
+            .create(Request::new(CreateUserCredentialRequest {
+                data: Some(data()),
+            }))
+            .await
+            .unwrap();
+        assert!(
+            sql_log(&state.db)[0].starts_with("INSERT INTO \"sys_user_credentials\""),
+            "the verbatim credential inserts directly"
+        );
+        let err = svc_of(&state_bare())
+            .create(Request::new(CreateUserCredentialRequest {
+                data: Some(data()),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        // update: no data; absent without the switch; absent with it
+        // (inserted); present (updated); a failing write.
+        let req = |allow_missing: Option<bool>| UpdateUserCredentialRequest {
+            id: 9,
+            allow_missing,
+            data: Some(data()),
+            ..Default::default()
+        };
+        let err = svc_of(&state_bare())
+            .update(Request::new(UpdateUserCredentialRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "invalid request"),
+        );
+        let err = svc_of(&Script::new().none().none().state())
+            .update(Request::new(req(None)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "user credential not found");
+        let state = Script::new().none().q([row()]).state();
+        svc_of(&state)
+            .update(Request::new(req(Some(true))))
+            .await
+            .unwrap();
+        assert!(
+            sql_log(&state.db)[1].starts_with("INSERT INTO \"sys_user_credentials\""),
+            "allow_missing inserts the absent row"
+        );
+        let state = Script::new().q([row()]).q([row()]).q([row()]).state();
+        svc_of(&state)
+            .update(Request::new(req(None)))
+            .await
+            .unwrap();
+        assert!(
+            sql_log(&state.db)[2].starts_with("UPDATE \"sys_user_credentials\""),
+            "the present row updates"
+        );
+        let state = Script::new().q([row()]).q([row()]).state();
+        let err = svc_of(&state)
+            .update(Request::new(req(None)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        // delete: only the id target deletes; zero rows is not found.
+        let del = |q: Option<DeleteBy>| Request::new(DeleteUserCredentialRequest { query_by: q });
+        let svc = svc_of(&state_bare());
+        let err = svc.delete(del(None)).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "user credential not found"),
+        );
+        let err = svc
+            .delete(del(Some(DeleteBy::UserId(42))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "user credential not found");
+        let state = Script::new().exec(1).state();
+        svc_of(&state)
+            .delete(del(Some(DeleteBy::Id(9))))
+            .await
+            .unwrap();
+        assert!(
+            sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_user_credentials\""),
+            "the delete is a plain exec"
+        );
+        let err = svc_of(&Script::new().exec(0).state())
+            .delete(del(Some(DeleteBy::Id(9))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "user credential not found");
+        let err = svc.delete(del(Some(DeleteBy::Id(9)))).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── verify / change / reset ───────────────────────────────────────
+
+    #[tokio::test]
+    async fn verify_credential_runs_in_the_platform_scope() {
+        let verify = |credential: &str, need_decrypt: bool| {
+            Request::new(VerifyCredentialRequest {
+                identity_type: IdentityType::Username as i32,
+                identifier: "alice".into(),
+                credential: credential.into(),
+                need_decrypt,
+            })
+        };
+        // The internal check never carries a tenant predicate.
+        let state = Script::new().q([row()]).state();
+        let resp = svc_of(&state)
+            .verify_credential(verify("k-123", false))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.success);
+        let log = sql_log(&state.db);
+        let where_clause = log[0].split("WHERE").nth(1).unwrap_or("");
+        assert!(!where_clause.contains("\"tenant_id\""), "unscoped");
+        // A wrong presentation is the bad-request answer; an empty one too.
+        let err = svc_of(&Script::new().q([row()]).state())
+            .verify_credential(verify("wrong", false))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "incorrect password"),
+        );
+        let err = svc_of(&Script::new().q([row()]).state())
+            .verify_credential(verify("", false))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "incorrect password");
+        // A malformed wire form is refused before any lookup.
+        let state = Script::new().state();
+        let err = svc_of(&state)
+            .verify_credential(verify("not-base64!!", true))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "invalid credential format"),
+        );
+        assert!(sql_log(&state.db).is_empty());
+        // A miss is not found; a failing lookup is Unavailable.
+        let err = svc_of(&Script::new().none().state())
+            .verify_credential(verify("k-123", false))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "user not found"),
+        );
+        let err = svc_of(&state_bare())
+            .verify_credential(verify("k-123", false))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::Unavailable, "db error")
+        );
+    }
+
+    #[tokio::test]
+    async fn change_credential_scopes_the_lookup_to_the_caller() {
+        let change = |old: &str, new: &str, need_decrypt: bool, tenant: &'static str| {
+            with_headers(
+                Request::new(ChangeCredentialRequest {
+                    identity_type: IdentityType::Username as i32,
+                    identifier: "alice".into(),
+                    old_credential: old.into(),
+                    new_credential: new.into(),
+                    need_decrypt,
+                }),
+                &[("x-tenant-id", tenant)],
+            )
+        };
+        // The tenant scope rides the lookup, then the write.
+        let state = Script::new().q([row()]).q([row()]).state();
+        svc_of(&state)
+            .change_credential(change("k-123", "k-new", false, "3"))
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("\"tenant_id\" = "), "{}", log[0]);
+        assert!(
+            log[1].starts_with("UPDATE \"sys_user_credentials\""),
+            "{}",
+            log[1]
+        );
+        // Without a tenant the lookup is unscoped.
+        let state = Script::new().q([row()]).q([row()]).state();
+        svc_of(&state)
+            .change_credential(change("k-123", "k-new", false, "0"))
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        let where_clause = log[0].split("WHERE").nth(1).unwrap_or("");
+        assert!(!where_clause.contains("\"tenant_id\""));
+        // A wrong old credential, a malformed wire form on either side, a
+        // missing row and an empty new credential are each refused.
+        let err = svc_of(&Script::new().q([row()]).state())
+            .change_credential(change("wrong", "k-new", false, "3"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "invalid old password"),
+        );
+        let err = svc_of(&state_bare())
+            .change_credential(change("not-base64!!", "k-new", true, "3"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "invalid old credential format");
+        let err = svc_of(&state_bare())
+            .change_credential(change(
+                "h1EAUNtwVm48wiz7iW1sjw==",
+                "not-base64!!",
+                true,
+                "3",
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "invalid new credential format");
+        let err = svc_of(&Script::new().none().state())
+            .change_credential(change("k-123", "k-new", false, "3"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "user credential not found"),
+        );
+        let err = svc_of(&Script::new().q([row()]).state())
+            .change_credential(change("k-123", "", false, "3"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "new credential cannot be empty");
+        // A failing write is Internal.
+        let err = svc_of(&Script::new().q([row()]).state())
+            .change_credential(change("k-123", "k-new", false, "3"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn reset_credential_skips_the_old_check() {
+        let reset = |new: &str, need_decrypt: bool, tenant: &'static str| {
+            with_headers(
+                Request::new(ResetCredentialRequest {
+                    identity_type: IdentityType::Username as i32,
+                    identifier: "alice".into(),
+                    new_credential: new.into(),
+                    need_decrypt,
+                }),
+                &[("x-tenant-id", tenant)],
+            )
+        };
+        let state = Script::new().q([row()]).q([row()]).state();
+        svc_of(&state)
+            .reset_credential(reset("k-new", false, "3"))
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("\"tenant_id\" = "), "{}", log[0]);
+        assert!(
+            log[1].starts_with("UPDATE \"sys_user_credentials\""),
+            "{}",
+            log[1]
+        );
+        let err = svc_of(&state_bare())
+            .reset_credential(reset("not-base64!!", true, "3"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                tonic::Code::InvalidArgument,
+                "invalid new credential format",
+            ),
+        );
+        let err = svc_of(&Script::new().q([row()]).state())
+            .reset_credential(reset("", false, "3"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "new credential cannot be empty");
+        let err = svc_of(&Script::new().none().state())
+            .reset_credential(reset("k-new", false, "3"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "user credential not found"),
+        );
+        let err = svc_of(&Script::new().q([row()]).state())
+            .reset_credential(reset("k-new", false, "3"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

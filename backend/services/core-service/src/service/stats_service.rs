@@ -300,3 +300,275 @@ impl statsv1::stats_service_server::StatsService for StatsService {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, Script};
+    use proto::proto::stats::service::v1::stats_service_server::StatsService as _;
+    use sea_orm::Value;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    /// The one-scalar raw row (every scalar statement reads the `n` column).
+    fn scalar_row(n: i64) -> BTreeMap<String, Value> {
+        BTreeMap::from([("n".to_string(), Value::BigInt(Some(n)))])
+    }
+
+    /// The content-trend day row (`u` / `po` / `c` columns).
+    fn trend_row(u: i64, po: i64, c: i64) -> BTreeMap<String, Value> {
+        BTreeMap::from([
+            ("u".to_string(), Value::BigInt(Some(u))),
+            ("po".to_string(), Value::BigInt(Some(po))),
+            ("c".to_string(), Value::BigInt(Some(c))),
+        ])
+    }
+
+    /// The interaction totals row (`likes` / `watches` / `views`).
+    fn totals_row(likes: i64, watches: i64, views: i64) -> BTreeMap<String, Value> {
+        BTreeMap::from([
+            ("likes".to_string(), Value::BigInt(Some(likes))),
+            ("watches".to_string(), Value::BigInt(Some(watches))),
+            ("views".to_string(), Value::BigInt(Some(views))),
+        ])
+    }
+
+    /// A top-list row; the title column is optional (the viewed board
+    /// ships none).
+    fn top_row(post_id: i64, count: i64, title: Option<&str>) -> BTreeMap<String, Value> {
+        let mut m = BTreeMap::from([
+            ("post_id".to_string(), Value::BigInt(Some(post_id))),
+            ("likes".to_string(), Value::BigInt(Some(count))),
+            ("views".to_string(), Value::BigInt(Some(count))),
+        ]);
+        if let Some(t) = title {
+            m.insert("title".to_string(), Value::String(Some(t.to_string())));
+        }
+        m
+    }
+
+    /// The login-activity day row (`d` / `s` / `f` / `u`).
+    fn activity_row(day: &str, s: i64, f: i64, u: i64) -> BTreeMap<String, Value> {
+        BTreeMap::from([
+            ("d".to_string(), Value::String(Some(day.to_string()))),
+            ("s".to_string(), Value::BigInt(Some(s))),
+            ("f".to_string(), Value::BigInt(Some(f))),
+            ("u".to_string(), Value::BigInt(Some(u))),
+        ])
+    }
+
+    #[tokio::test]
+    async fn get_dashboard_overview_aggregates_the_fifteen_scalars() {
+        // Three entity counts, then the twelve raw scalar statements in
+        // issue order.
+        let state = Script::new()
+            .q([count_row(3)])
+            .q([count_row(5)])
+            .q([count_row(7)])
+            .q([scalar_row(100)])
+            .q([scalar_row(1)])
+            .q([scalar_row(2)])
+            .q([scalar_row(3)])
+            .q([scalar_row(4)])
+            .q([scalar_row(9)])
+            .q([scalar_row(1024)])
+            .q([scalar_row(3)])
+            .q([scalar_row(512)])
+            .q([scalar_row(6)])
+            .q([scalar_row(2)])
+            .q([scalar_row(1)])
+            .state();
+        let svc = StatsService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .get_dashboard_overview(Request::new(statsv1::GetDashboardOverviewRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.user_count, 3);
+        assert_eq!(resp.post_count, 5);
+        assert_eq!(resp.comment_count, 7);
+        assert_eq!(resp.interaction_count, 100);
+        assert_eq!(resp.new_user_count_week, 1);
+        assert_eq!(resp.new_like_count_week, 4);
+        assert_eq!(resp.media_asset_count, 9);
+        assert_eq!(resp.media_storage_bytes, 1024);
+        assert_eq!(resp.pending_comment_count, 6);
+        assert_eq!(resp.draft_post_count, 2);
+        assert_eq!(resp.scheduled_post_count, 1);
+
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 15);
+        assert!(log[0].contains("sys_users"), "{}", log[0]);
+        assert!(log[3].contains("interaction_counters"), "{}", log[3]);
+        assert!(log[13].contains("POST_STATUS_DRAFT"), "{}", log[13]);
+        assert!(log[14].contains("POST_STATUS_SCHEDULED"), "{}", log[14]);
+
+        // A count failing answers Internal.
+        let svc = StatsService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .get_dashboard_overview(Request::new(statsv1::GetDashboardOverviewRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        // A scalar statement answering no row is the missing-aggregate
+        // error, not a zero.
+        let svc = StatsService {
+            state: Script::new()
+                .q([count_row(1)])
+                .q([count_row(1)])
+                .q([count_row(1)])
+                .none()
+                .state(),
+        };
+        let err = svc
+            .get_dashboard_overview(Request::new(statsv1::GetDashboardOverviewRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        assert_eq!(err.message(), "aggregate row missing");
+    }
+
+    #[tokio::test]
+    async fn get_content_trend_buckets_per_day() {
+        // Two days: one raw statement each, newest first.
+        let state = Script::new()
+            .q([trend_row(1, 2, 3)])
+            .q([trend_row(4, 5, 6)])
+            .state();
+        let svc = StatsService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .get_content_trend(Request::new(statsv1::GetContentTrendRequest { days: 2 }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.users.len(), 2);
+        assert_eq!(resp.posts.len(), 2);
+        assert_eq!(resp.comments.len(), 2);
+        // The loop walks i = 1, 0 — yesterday first (consuming mock rows in order).
+        assert_eq!(resp.users[0].value, 1);
+        assert_eq!(resp.users[1].value, 4);
+        assert_eq!(resp.posts[1].value, 5);
+        assert_eq!(resp.comments[0].value, 3);
+        for point in resp.users.iter().chain(resp.posts.iter()) {
+            assert_eq!(point.date.len(), 10, "{}", point.date);
+        }
+
+        // days clamps onto at least one statement.
+        let state = Script::new().q([trend_row(0, 0, 0)]).state();
+        let svc = StatsService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .get_content_trend(Request::new(statsv1::GetContentTrendRequest { days: 0 }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.users.len(), 1);
+        assert_eq!(sql_log(&state.db).len(), 1);
+
+        // The raw statement failing answers Internal.
+        let svc = StatsService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .get_content_trend(Request::new(statsv1::GetContentTrendRequest { days: 1 }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_interaction_stats_reads_totals_and_both_boards() {
+        let state = Script::new()
+            .q([totals_row(10, 4, 30)])
+            .q([top_row(1, 7, Some("标题"))])
+            .q([top_row(2, 20, None)])
+            .state();
+        let svc = StatsService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .get_interaction_stats(Request::new(statsv1::GetInteractionStatsRequest {
+                top_n: 5,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total_likes, 10);
+        assert_eq!(resp.total_watches, 4);
+        assert_eq!(resp.total_views, 30);
+        assert_eq!(resp.top_liked_posts.len(), 1);
+        assert_eq!(resp.top_liked_posts[0].target_id, 1);
+        assert_eq!(resp.top_liked_posts[0].title, "标题");
+        assert_eq!(resp.top_liked_posts[0].like_count, 7);
+        // The viewed board carries no title — the absent column folds to "".
+        assert_eq!(resp.top_viewed_posts.len(), 1);
+        assert_eq!(resp.top_viewed_posts[0].target_id, 2);
+        assert_eq!(resp.top_viewed_posts[0].title, "");
+        assert_eq!(resp.top_viewed_posts[0].like_count, 20);
+
+        // The totals row missing is the internal error.
+        let svc = StatsService {
+            state: Script::new().none().state(),
+        };
+        let err = svc
+            .get_interaction_stats(Request::new(statsv1::GetInteractionStatsRequest {
+                top_n: 5,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        assert_eq!(err.message(), "totals row missing");
+
+        // The boards failing answers Internal.
+        let svc = StatsService {
+            state: Script::new().q([totals_row(1, 1, 1)]).q_err(db_err()).state(),
+        };
+        let err = svc
+            .get_interaction_stats(Request::new(statsv1::GetInteractionStatsRequest {
+                top_n: 5,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_login_activity_splits_the_daily_buckets() {
+        let state = Script::new()
+            .q([activity_row("2027-01-01", 5, 2, 3), activity_row("2027-01-02", 1, 0, 1)])
+            .state();
+        let svc = StatsService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .get_login_activity(Request::new(statsv1::GetLoginActivityRequest { days: 7 }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.success.len(), 2);
+        assert_eq!(resp.failed.len(), 2);
+        assert_eq!(resp.active_users.len(), 2);
+        assert_eq!(resp.success[0].date, "2027-01-01");
+        assert_eq!(resp.success[0].value, 5);
+        assert_eq!(resp.failed[0].value, 2);
+        assert_eq!(resp.active_users[1].value, 1);
+
+        // The raw statement failing answers Internal.
+        let svc = StatsService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .get_login_activity(Request::new(statsv1::GetLoginActivityRequest { days: 7 }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

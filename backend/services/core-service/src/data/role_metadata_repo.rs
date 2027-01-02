@@ -24,3 +24,56 @@ pub async fn role_metadata_by_role_id(
         .await
         .map_err(db_status)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+
+    fn metadata(role_id: i64, is_template: Option<bool>) -> sys_role_metadata::Model {
+        sys_role_metadata::Model {
+            id: 1,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(3),
+            role_id: Some(role_id),
+            is_template,
+            template_for: None,
+            template_version: None,
+            last_synced_version: None,
+            last_synced_at: None,
+            sync_policy: Some("AUTO".into()),
+            scope: Some("TENANT".into()),
+            custom_overrides: serde_json::json!({}),
+        }
+    }
+
+    #[tokio::test]
+    async fn role_metadata_by_role_id_answers_the_row_the_miss_or_the_failure() {
+        let state = Script::new().q([metadata(11, Some(false))]).state();
+        let got = role_metadata_by_role_id(&state.db, 11).await.unwrap();
+        assert_eq!(got.as_ref().and_then(|m| m.role_id), Some(11));
+        assert_eq!(got.as_ref().and_then(|m| m.is_template), Some(false));
+        assert!(
+            sql_log(&state.db)[0].contains(r#""sys_role_metadata"."role_id" = $1"#),
+            "the lookup rides the role id column"
+        );
+
+        // A role without a metadata row answers None — never an error.
+        let state = Script::new().none().state();
+        assert!(role_metadata_by_role_id(&state.db, 11)
+            .await
+            .unwrap()
+            .is_none());
+
+        // A failing statement surfaces as Internal.
+        let err = role_metadata_by_role_id(&state_bare().db, 11)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

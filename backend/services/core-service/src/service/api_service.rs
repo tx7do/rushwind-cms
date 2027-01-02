@@ -185,3 +185,275 @@ impl permissionv1::api_service_server::ApiService for ApiService {
     }
 }
 use crate::data::api_repo;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use proto::proto::pagination::PagingRequest;
+    use proto::proto::permission::service::v1::api_service_server::ApiService as _;
+    use proto::proto::permission::service::v1::delete_api_request::QueryBy as DeleteBy;
+    use proto::proto::permission::service::v1::get_api_request::QueryBy as GetBy;
+    use proto::proto::permission::service::v1::{
+        Api, CreateApiRequest, DeleteApiRequest, GetApiRequest, SyncApisRequest,
+        UpdateApiRequest,
+    };
+    use std::sync::Arc;
+
+    fn api_row(id: i64) -> sys_apis::Model {
+        sys_apis::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            status: "ON".into(),
+            tenant_id: Some(0),
+            description: Some("说明".into()),
+            module: Some("task".into()),
+            module_description: None,
+            operation: Some(format!("core.task.api{id}")),
+            path: Some(format!("/p{id}")),
+            method: Some("GET".into()),
+            scope: None,
+        }
+    }
+
+    fn api_data() -> Option<Api> {
+        Some(Api {
+            operation: Some("core.task.create".into()),
+            path: Some("/tasks".into()),
+            method: Some("POST".into()),
+            module: Some("task".into()),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn list_maps_the_paged_rows_and_their_total() {
+        let state = Script::new().q([count_row(1)]).q([api_row(1)]).state();
+        let svc = ApiService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        let item = &resp.items[0];
+        assert_eq!(item.id, Some(1));
+        assert_eq!(item.status, Some(1));
+        assert_eq!(item.method.as_deref(), Some("GET"));
+        assert_eq!(item.operation.as_deref(), Some("core.task.api1"));
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("COUNT(*)"), "{}", log[0]);
+        assert!(log[1].starts_with("SELECT"), "{}", log[1]);
+        // The page query failing answers Internal.
+        let svc = ApiService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn count_reads_the_aggregate() {
+        let svc = ApiService {
+            state: Script::new().q([count_row(6)]).state(),
+        };
+        let resp = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.count, 6);
+        let svc = ApiService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_resolves_only_by_id() {
+        let req = |q: Option<GetBy>| {
+            Request::new(GetApiRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let svc = ApiService {
+            state: Script::new().q([api_row(3)]).state(),
+        };
+        let got = svc.get(req(Some(GetBy::Id(3)))).await.unwrap().into_inner();
+        assert_eq!(got.id, Some(3));
+        assert_eq!(got.path.as_deref(), Some("/p3"));
+
+        let svc = ApiService { state: state_bare() };
+        let err = svc.get(req(None)).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        let svc = ApiService {
+            state: Script::new().none().state(),
+        };
+        let err = svc.get(req(Some(GetBy::Id(9)))).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn create_inserts_and_requires_the_data() {
+        let svc = ApiService { state: state_bare() };
+        let err = svc
+            .create(Request::new(CreateApiRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        let state = Script::new().q([api_row(4)]).state();
+        let svc = ApiService {
+            state: Arc::clone(&state),
+        };
+        svc.create(Request::new(CreateApiRequest { data: api_data() }))
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("INSERT INTO \"sys_apis\""), "{}", log[0]);
+        let svc = ApiService { state: state_bare() };
+        let err = svc
+            .create(Request::new(CreateApiRequest { data: api_data() }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn update_patches_the_descriptions() {
+        let state = Script::new().q([api_row(1)]).q([api_row(1)]).state();
+        let svc = ApiService {
+            state: Arc::clone(&state),
+        };
+        svc.update(Request::new(UpdateApiRequest {
+            id: 1,
+            data: Some(Api {
+                description: Some("新说明".into()),
+                module_description: Some("模块说明".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[1].starts_with("UPDATE \"sys_apis\""), "{}", log[1]);
+        assert!(log[1].contains("\"description\""), "{}", log[1]);
+
+        // A missing row is not found.
+        let svc = ApiService {
+            state: Script::new().none().state(),
+        };
+        let err = svc
+            .update(Request::new(UpdateApiRequest {
+                id: 1,
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn delete_requires_the_id_discriminator() {
+        let svc = ApiService { state: state_bare() };
+        let err = svc
+            .delete(Request::new(DeleteApiRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+
+        let state = Script::new().exec(1).state();
+        let svc = ApiService {
+            state: Arc::clone(&state),
+        };
+        svc.delete(Request::new(DeleteApiRequest {
+            query_by: Some(DeleteBy::Id(1)),
+        }))
+        .await
+        .unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_apis\""));
+        let svc = ApiService { state: state_bare() };
+        let err = svc
+            .delete(Request::new(DeleteApiRequest {
+                query_by: Some(DeleteBy::Id(1)),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn sync_apis_upserts_each_operation() {
+        // An empty route table writes nothing.
+        let state = Script::new().state();
+        let svc = ApiService {
+            state: Arc::clone(&state),
+        };
+        svc.sync_apis(Request::new(SyncApisRequest::default()))
+            .await
+            .unwrap();
+        assert!(sql_log(&state.db).is_empty());
+
+        // A registered operation updates in place (lookup, then the write).
+        let state = Script::new().q([api_row(1)]).q([api_row(1)]).state();
+        let svc = ApiService {
+            state: Arc::clone(&state),
+        };
+        svc.sync_apis(Request::new(SyncApisRequest {
+            apis: vec![api_data().unwrap()],
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("\"operation\""), "{}", log[0]);
+        assert!(log[1].starts_with("UPDATE \"sys_apis\""), "{}", log[1]);
+
+        // A new operation inserts.
+        let state = Script::new().none().q([api_row(2)]).state();
+        let svc = ApiService {
+            state: Arc::clone(&state),
+        };
+        svc.sync_apis(Request::new(SyncApisRequest {
+            apis: vec![api_data().unwrap()],
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[1].starts_with("INSERT INTO \"sys_apis\""), "{}", log[1]);
+
+        // The lookup failing answers Internal.
+        let svc = ApiService { state: state_bare() };
+        let err = svc
+            .sync_apis(Request::new(SyncApisRequest {
+                apis: vec![api_data().unwrap()],
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

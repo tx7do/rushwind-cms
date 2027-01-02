@@ -58,3 +58,141 @@ pub async fn permission_ids_by_role_ids(
         .map_err(db_status)?;
     Ok(rows.into_iter().map(|r| r.permission_id).collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+    use sea_orm::Set;
+
+    fn binding(id: i64, role_id: i64, permission_id: i64) -> sys_role_permissions::Model {
+        sys_role_permissions::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(3),
+            status: "ON".into(),
+            role_id,
+            permission_id,
+            effect: None,
+            priority: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn role_permissions_by_id_answers_the_row_or_the_labelled_not_found() {
+        let state = Script::new().q([binding(1, 11, 100)]).state();
+        let got = role_permissions_by_id(&state.db, 1).await.unwrap();
+        assert_eq!((got.role_id, got.permission_id), (11, 100));
+        assert!(sql_log(&state.db)[0].contains(r#""sys_role_permissions"."id" = $1"#));
+        let state = Script::new().none().state();
+        let err = role_permissions_by_id(&state.db, 1).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "role permissions not found")
+        );
+        let err = role_permissions_by_id(&state_bare().db, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_update_and_delete_speak_the_expected_statements() {
+        let fresh = sys_role_permissions::ActiveModel {
+            role_id: Set(11),
+            permission_id: Set(100),
+            status: Set("ON".into()),
+            ..Default::default()
+        };
+        let state = Script::new().q([binding(1, 11, 100)]).state();
+        let inserted = insert_role_permissions(&state.db, fresh.clone())
+            .await
+            .unwrap();
+        assert_eq!(inserted.id, 1);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_role_permissions\""),
+            "{}",
+            log[0]
+        );
+        let err = insert_role_permissions(&state_bare().db, fresh)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let state = Script::new().q([binding(1, 11, 100)]).state();
+        let updated = update_role_permissions(
+            &state.db,
+            sys_role_permissions::ActiveModel {
+                status: Set("OFF".into()),
+                ..binding(1, 11, 100).into()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.id, 1);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("UPDATE \"sys_role_permissions\""),
+            "{}",
+            log[0]
+        );
+        let err = update_role_permissions(
+            &state_bare().db,
+            sys_role_permissions::ActiveModel {
+                status: Set("OFF".into()),
+                ..binding(1, 11, 100).into()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let state = Script::new().exec(1).state();
+        delete_role_permissions(&state.db, 1).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_role_permissions\""));
+        let err = delete_role_permissions(&state_bare().db, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn permission_ids_by_role_ids_is_empty_in_empty_out_and_batches_otherwise() {
+        let state = Script::new().state();
+        assert!(permission_ids_by_role_ids(&state.db, &[])
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(
+            sql_log(&state.db).is_empty(),
+            "an empty batch never queries"
+        );
+
+        let state = Script::new()
+            .q([
+                binding(1, 11, 100),
+                binding(2, 11, 101),
+                binding(3, 12, 100),
+            ])
+            .state();
+        let ids = permission_ids_by_role_ids(&state.db, &[11, 12])
+            .await
+            .unwrap();
+        assert_eq!(ids, [100, 101, 100]);
+        let log = sql_log(&state.db);
+        assert!(log[0].contains("\"role_id\" IN ("), "{}", log[0]);
+
+        let err = permission_ids_by_role_ids(&state_bare().db, &[11])
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

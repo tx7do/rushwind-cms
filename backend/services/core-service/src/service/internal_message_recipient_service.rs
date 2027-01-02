@@ -261,3 +261,366 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use proto::proto::internal_message::service::v1::internal_message_recipient_service_server::InternalMessageRecipientService as _;
+    use proto::proto::internal_message::service::v1::{
+        DeleteNotificationFromInboxRequest, GetInternalMessageRecipientRequest,
+        MarkNotificationAsReadRequest, MarkNotificationsStatusRequest,
+    };
+    use proto::proto::pagination::paging_request::FilteringType;
+    use proto::proto::pagination::PagingRequest;
+    use std::sync::Arc;
+
+    fn rcpt_row(id: i64, message_id: Option<i64>, uid: i64) -> internal_message_recipients::Model {
+        internal_message_recipients::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            tenant_id: Some(0),
+            message_id,
+            recipient_user_id: Some(uid),
+            status: Some("RECEIVED".into()),
+            received_at: None,
+            read_at: None,
+        }
+    }
+
+    fn msg_row(id: i64) -> internal_messages::Model {
+        internal_messages::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(0),
+            title: Some(format!("标题{id}")),
+            content: Some("正文".into()),
+            sender_id: 1,
+            category_id: None,
+            status: Some("PUBLISHED".into()),
+            r#type: Some("NOTIFICATION".into()),
+        }
+    }
+
+    /// A request carrying the operator identity.
+    fn authed<T>(msg: T) -> Request<T> {
+        let mut r = Request::new(msg);
+        r.metadata_mut().insert("x-user-id", "7".parse().unwrap());
+        r
+    }
+
+    #[tokio::test]
+    async fn list_maps_the_paged_rows_and_their_total() {
+        let state = Script::new().q([count_row(1)]).q([rcpt_row(1, Some(5), 7)]).state();
+        let svc = InternalMessageRecipientService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        let item = &resp.items[0];
+        assert_eq!(item.id, Some(1));
+        assert_eq!(item.status, Some(1));
+        assert_eq!(item.recipient_user_id, Some(7));
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("COUNT(*)"), "{}", log[0]);
+        // The page query failing answers Internal.
+        let svc = InternalMessageRecipientService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_resolves_only_by_id() {
+        let req = |q: Option<imv1::get_internal_message_recipient_request::QueryBy>| {
+            Request::new(GetInternalMessageRecipientRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let svc = InternalMessageRecipientService {
+            state: Script::new().q([rcpt_row(2, Some(5), 7)]).state(),
+        };
+        let got = svc
+            .get(req(Some(imv1::get_internal_message_recipient_request::QueryBy::Id(2))))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(2));
+
+        let svc = InternalMessageRecipientService { state: state_bare() };
+        let err = svc.get(req(None)).await.unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+        let svc = InternalMessageRecipientService {
+            state: Script::new().none().state(),
+        };
+        let err = svc
+            .get(req(Some(imv1::get_internal_message_recipient_request::QueryBy::Id(9))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn list_user_inbox_scopes_the_operator_and_joins_the_messages() {
+        // The operator identity is mandatory.
+        let svc = InternalMessageRecipientService { state: state_bare() };
+        let err = svc
+            .list_user_inbox(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        // The plain inbox: paged receipts + the batch message join.
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([rcpt_row(1, Some(5), 7)])
+            .q([msg_row(5)])
+            .state();
+        let svc = InternalMessageRecipientService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .list_user_inbox(authed(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        assert_eq!(resp.items[0].title.as_deref(), Some("标题5"));
+        assert_eq!(resp.items[0].content.as_deref(), Some("正文"));
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 3);
+        // The receipt scope rides the operator's user id.
+        assert!(log[0].contains("\"recipient_user_id\""), "{}", log[0]);
+
+        // The numeric status filter folds onto the stored value name.
+        let state = Script::new()
+            .q([count_row(0)])
+            .none()
+            .state();
+        let svc = InternalMessageRecipientService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .list_user_inbox(authed(PagingRequest {
+                filtering_type: Some(FilteringType::Query(r#"{"status": "2"}"#.into())),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.items.is_empty());
+        let log = sql_log(&state.db);
+        assert!(log[0].contains("\"status\""), "{}", log[0]);
+
+        // A malformed filter is ignored; receipts without a message id
+        // skip the join.
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([rcpt_row(2, None, 7)])
+            .state();
+        let svc = InternalMessageRecipientService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .list_user_inbox(authed(PagingRequest {
+                filtering_type: Some(FilteringType::Query("not json".into())),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.items.len(), 1);
+        assert_eq!(resp.items[0].title, None);
+        assert_eq!(sql_log(&state.db).len(), 2);
+
+        // The message join failing answers Internal.
+        let svc = InternalMessageRecipientService {
+            state: Script::new()
+                .q([count_row(1)])
+                .q([rcpt_row(1, Some(5), 7)])
+                .q_err(db_err())
+                .state(),
+        };
+        let err = svc
+            .list_user_inbox(authed(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn mark_as_read_only_touches_the_operator_rows() {
+        // The operator identity is mandatory.
+        let svc = InternalMessageRecipientService { state: state_bare() };
+        let err = svc
+            .mark_notification_as_read(Request::new(MarkNotificationAsReadRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        // The operator's own row flips to READ through RETURNING.
+        let state = Script::new()
+            .q([rcpt_row(1, Some(5), 7)])
+            .q([rcpt_row(1, Some(5), 7)])
+            .state();
+        let svc = InternalMessageRecipientService {
+            state: Arc::clone(&state),
+        };
+        svc.mark_notification_as_read(authed(MarkNotificationAsReadRequest {
+            recipient_ids: vec![1],
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(
+            log[1].starts_with("UPDATE \"internal_message_recipients\""),
+            "{}",
+            log[1]
+        );
+
+        // Someone else's row is skipped without a write; a missing row
+        // too.
+        let state = Script::new().q([rcpt_row(2, Some(5), 99)]).none().state();
+        let svc = InternalMessageRecipientService {
+            state: Arc::clone(&state),
+        };
+        svc.mark_notification_as_read(authed(MarkNotificationAsReadRequest {
+            recipient_ids: vec![2, 3],
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 2);
+
+        // The lookup failing surfaces as Internal.
+        let svc = InternalMessageRecipientService { state: state_bare() };
+        let err = svc
+            .mark_notification_as_read(authed(MarkNotificationAsReadRequest {
+                recipient_ids: vec![1],
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn mark_status_validates_then_bulk_updates() {
+        // The operator identity is mandatory.
+        let svc = InternalMessageRecipientService { state: state_bare() };
+        let err = svc
+            .mark_notifications_status(Request::new(MarkNotificationsStatusRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        // The empty id set and the unknown status are refused.
+        let svc = InternalMessageRecipientService { state: state_bare() };
+        let err = svc
+            .mark_notifications_status(authed(MarkNotificationsStatusRequest {
+                recipient_ids: vec![],
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "invalid parameter");
+        let err = svc
+            .mark_notifications_status(authed(MarkNotificationsStatusRequest {
+                recipient_ids: vec![1],
+                new_status: 99,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "unknown notification status");
+
+        // The happy path bulk-updates the caller's own rows.
+        let state = Script::new().exec(3).state();
+        let svc = InternalMessageRecipientService {
+            state: Arc::clone(&state),
+        };
+        svc.mark_notifications_status(authed(MarkNotificationsStatusRequest {
+            recipient_ids: vec![1, 2, 3],
+            new_status: 2,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("UPDATE \"internal_message_recipients\""),
+            "{}",
+            log[0]
+        );
+        // The bulk update failing surfaces as Internal.
+        let svc = InternalMessageRecipientService { state: state_bare() };
+        let err = svc
+            .mark_notifications_status(authed(MarkNotificationsStatusRequest {
+                recipient_ids: vec![1],
+                new_status: 2,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn delete_from_inbox_scopes_to_the_operator() {
+        // The operator identity is mandatory.
+        let svc = InternalMessageRecipientService { state: state_bare() };
+        let err = svc
+            .delete_notification_from_inbox(Request::new(DeleteNotificationFromInboxRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        let state = Script::new().exec(2).state();
+        let svc = InternalMessageRecipientService {
+            state: Arc::clone(&state),
+        };
+        svc.delete_notification_from_inbox(authed(DeleteNotificationFromInboxRequest {
+            recipient_ids: vec![1, 2],
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("DELETE FROM \"internal_message_recipients\""),
+            "{}",
+            log[0]
+        );
+        // The delete failing surfaces as Internal.
+        let svc = InternalMessageRecipientService { state: state_bare() };
+        let err = svc
+            .delete_notification_from_inbox(authed(DeleteNotificationFromInboxRequest {
+                recipient_ids: vec![1],
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

@@ -390,3 +390,639 @@ mod tests {
         assert_eq!(compute_tree_path("1", 2), "1/2/");
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use identityv1::delete_org_unit_request::QueryBy as DeleteBy;
+    use identityv1::get_org_unit_request::QueryBy as GetBy;
+    use identityv1::org_unit_service_server::OrgUnitService as _;
+    use identityv1::{
+        CreateOrgUnitRequest, DeleteOrgUnitRequest, GetOrgUnitRequest, OrgUnit,
+        UpdateOrgUnitRequest,
+    };
+    use proto::proto::pagination::PagingRequest;
+    use std::collections::HashMap;
+
+    // ── the fixtures ──────────────────────────────────────────────────
+
+    fn unit(id: i64, parent_id: Option<i64>) -> sys_org_units::Model {
+        sys_org_units::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            status: "ON".into(),
+            sort_order: None,
+            tenant_id: Some(3),
+            remark: None,
+            description: None,
+            path: Some(format!("/{id}/")),
+            name: format!("unit-{id}"),
+            code: None,
+            leader_id: None,
+            r#type: "DEPARTMENT".into(),
+            business_scopes: None,
+            external_id: None,
+            is_legal_entity: None,
+            registration_number: None,
+            tax_id: None,
+            legal_entity_org_id: None,
+            address: None,
+            phone: None,
+            email: None,
+            timezone: None,
+            country: None,
+            latitude: None,
+            longitude: None,
+            start_at: None,
+            end_at: None,
+            contact_user_id: None,
+            permission_tags: None,
+            parent_id,
+        }
+    }
+
+    fn user(id: i64, name: &str) -> sys_users::Model {
+        sys_users::Model {
+            id,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            remark: None,
+            tenant_id: Some(3),
+            username: Some(name.into()),
+            nickname: None,
+            realname: None,
+            email: None,
+            mobile: None,
+            telephone: None,
+            avatar: None,
+            address: None,
+            region: None,
+            description: None,
+            gender: None,
+            last_login_at: None,
+            last_login_ip: None,
+            locked_until: None,
+            status: Some("NORMAL".into()),
+        }
+    }
+
+    fn svc_of(state: &Arc<AppState>) -> OrgUnitService {
+        OrgUnitService {
+            state: Arc::clone(state),
+        }
+    }
+
+    /// The statements executed so far as (sql, bound values), in order —
+    /// drains the log.
+    fn statements(db: &sea_orm::DatabaseConnection) -> Vec<(String, Vec<sea_orm::Value>)> {
+        db.clone()
+            .into_transaction_log()
+            .iter()
+            .flat_map(|t| t.statements())
+            .map(|s| {
+                (
+                    s.sql.to_string(),
+                    s.values.clone().map(|v| v.0).unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    fn has_string(values: &[sea_orm::Value], pred: impl Fn(&str) -> bool) -> bool {
+        values.iter().any(|v| match v {
+            sea_orm::Value::String(Some(s)) => pred(s),
+            _ => false,
+        })
+    }
+
+    fn has_bigint(values: &[sea_orm::Value], n: i64) -> bool {
+        values
+            .iter()
+            .any(|v| matches!(v, sea_orm::Value::BigInt(Some(m)) if *m == n))
+    }
+
+    fn ts() -> pbjson_types::Timestamp {
+        pbjson_types::Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 0,
+        }
+    }
+
+    // ── the private helpers ───────────────────────────────────────────
+
+    #[test]
+    fn ts_to_column_converts_or_drops() {
+        assert_eq!(ts_to_column(None), None);
+        let got = ts_to_column(Some(pbjson_types::Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 500_000_000,
+        }))
+        .unwrap();
+        assert_eq!(
+            (got.timestamp(), got.timestamp_subsec_nanos()),
+            (1_700_000_000, 500_000_000)
+        );
+        // Instants outside chrono's range answer None.
+        assert_eq!(
+            ts_to_column(Some(pbjson_types::Timestamp {
+                seconds: i64::MAX,
+                nanos: 0
+            })),
+            None
+        );
+        assert_eq!(
+            ts_to_column(Some(pbjson_types::Timestamp {
+                seconds: i64::MIN,
+                nanos: 0
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn fill_user_names_walks_the_children() {
+        let users: HashMap<i64, String> = [(7, "leader".to_string()), (8, "contact".to_string())]
+            .into_iter()
+            .collect();
+        let mut items = vec![OrgUnit {
+            leader_id: Some(7),
+            contact_user_id: Some(8),
+            children: vec![OrgUnit {
+                leader_id: Some(8),
+                contact_user_id: Some(99),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        fill_user_names(&mut items, &users);
+        assert_eq!(items[0].leader_name.as_deref(), Some("leader"));
+        assert_eq!(items[0].contact_user_name.as_deref(), Some("contact"));
+        assert_eq!(items[0].children[0].leader_name.as_deref(), Some("contact"));
+        // An unknown user id keeps the name absent.
+        assert_eq!(items[0].children[0].contact_user_name, None);
+        // An item without ids has nothing to bind.
+        let mut plain = vec![OrgUnit::default()];
+        fill_user_names(&mut plain, &users);
+        assert_eq!(
+            (plain[0].leader_name.as_deref(), plain[0].contact_user_name.as_deref()),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn org_unit_proto_maps_the_row_with_the_fixed_discriminants() {
+        let p = org_unit_proto(unit(4, Some(1)));
+        assert_eq!(p.id, Some(4));
+        assert_eq!(p.name.as_deref(), Some("unit-4"));
+        assert_eq!(p.path.as_deref(), Some("/4/"));
+        assert_eq!(p.tenant_id, Some(3));
+        assert_eq!(p.parent_id, None);
+        assert_eq!(p.status, Some(1));
+        assert_eq!(p.r#type, Some(1));
+        assert!(p.created_at.is_none());
+    }
+
+    // ── list / count / get ────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn list_backfills_the_leader_and_contact_names() {
+        let state = Script::new()
+            .q([count_row(2)])
+            .q([
+                sys_org_units::Model {
+                    leader_id: Some(7),
+                    contact_user_id: Some(8),
+                    ..unit(1, None)
+                },
+                unit(2, Some(1)),
+            ])
+            .q([user(7, "leader"), user(8, "contact")])
+            .state();
+        let resp = svc_of(&state)
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 2);
+        assert_eq!(resp.items[0].leader_name.as_deref(), Some("leader"));
+        assert_eq!(resp.items[0].contact_user_name, None);
+        assert_eq!(resp.items[1].leader_name, None);
+        assert_eq!(sql_log(&state.db).len(), 3, "count, page, the name batch");
+
+        // No names to bind: no lookup.
+        let state = Script::new().q([count_row(1)]).q([unit(1, None)]).state();
+        svc_of(&state)
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 2);
+        // The lookup is best-effort.
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([sys_org_units::Model {
+                leader_id: Some(7),
+                ..unit(1, None)
+            }])
+            .state();
+        let resp = svc_of(&state)
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.items[0].leader_id, Some(7));
+        assert_eq!(resp.items[0].leader_name, None);
+        // The page failing answers Internal.
+        let err = svc_of(&Script::new().q([count_row(1)]).q_err(db_err()).state())
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn count_reads_the_aggregate() {
+        let svc = svc_of(&Script::new().q([count_row(12)]).state());
+        let resp = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.count, 12);
+        let err = svc_of(&Script::new().q_err(db_err()).state())
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_requires_the_id_and_binds_the_names() {
+        let req = |q: Option<GetBy>| {
+            Request::new(GetOrgUnitRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let state = Script::new()
+            .q([sys_org_units::Model {
+                leader_id: Some(7),
+                ..unit(4, Some(1))
+            }])
+            .q([user(7, "leader")])
+            .state();
+        let got = svc_of(&state)
+            .get(req(Some(GetBy::Id(4))))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(4));
+        assert_eq!(got.leader_name.as_deref(), Some("leader"));
+
+        let err = svc_of(&state_bare()).get(req(None)).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        let err = svc_of(&Script::new().none().state())
+            .get(req(Some(GetBy::Id(4))))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "org units not found")
+        );
+        let err = svc_of(&state_bare())
+            .get(req(Some(GetBy::Id(4))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── create ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn create_writes_the_row_then_derives_the_tree_path() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create(Request::new(CreateOrgUnitRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        // A root node: the path is the bare slash. The enum ordinals
+        // store as their names; the explicit id is honoured.
+        let state = Script::new().q([unit(9, None)]).q([unit(9, None)]).state();
+        svc_of(&state)
+            .create(Request::new(CreateOrgUnitRequest {
+                data: Some(OrgUnit {
+                    id: Some(9),
+                    name: Some("总部".into()),
+                    status: Some(1),
+                    r#type: Some(2),
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap();
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 4);
+        assert_eq!(stmts[0].0, "BEGIN");
+        assert!(
+            stmts[1].0.starts_with("INSERT INTO \"sys_org_units\""),
+            "{}",
+            stmts[1].0
+        );
+        assert!(
+            has_string(&stmts[1].1, |s| s == "ON") && has_string(&stmts[1].1, |s| s == "DEPARTMENT"),
+            "{:?}",
+            stmts[1].1
+        );
+        assert!(has_bigint(&stmts[1].1, 9), "{:?}", stmts[1].1);
+        assert!(
+            stmts[2].0.starts_with("UPDATE \"sys_org_units\""),
+            "{}",
+            stmts[2].0
+        );
+        assert!(has_string(&stmts[2].1, |s| s == "/"), "{:?}", stmts[2].1);
+        assert_eq!(stmts[3].0, "COMMIT");
+
+        // A child node reads the parent's path and appends its own id;
+        // unknown enum ordinals leave the columns unset.
+        let state = Script::new()
+            .q([unit(9, Some(4))])
+            .q([unit(4, None)])
+            .q([unit(9, Some(4))])
+            .state();
+        svc_of(&state)
+            .create(Request::new(CreateOrgUnitRequest {
+                data: Some(OrgUnit {
+                    name: Some("研发部".into()),
+                    parent_id: Some(4),
+                    status: Some(99),
+                    r#type: Some(-1),
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap();
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 5);
+        assert!(
+            stmts[2].0.contains(r#""sys_org_units"."id" = $1"#),
+            "the parent read: {}",
+            stmts[2].0
+        );
+        assert!(
+            has_string(&stmts[3].1, |s| s == "/4/9/"),
+            "{:?}",
+            stmts[3].1
+        );
+        assert!(
+            !has_string(&stmts[1].1, |s| s == "ON")
+                && !has_string(&stmts[1].1, |s| s == "DEPARTMENT"),
+            "{:?}",
+            stmts[1].1
+        );
+
+        // A missing parent aborts the write-back.
+        let state = Script::new().q([unit(9, Some(4))]).none().state();
+        let err = svc_of(&state)
+            .create(Request::new(CreateOrgUnitRequest {
+                data: Some(OrgUnit {
+                    parent_id: Some(4),
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "org units not found")
+        );
+        // A failing insert surfaces as Internal.
+        let err = svc
+            .create(Request::new(CreateOrgUnitRequest {
+                data: Some(OrgUnit::default()),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── update ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn update_rewrites_the_present_columns_or_creates_on_allow_missing() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .update(Request::new(UpdateOrgUnitRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        // allow_missing on an absent row routes to the create face: the
+        // probe, then the create's own transaction.
+        let state = Script::new()
+            .none()
+            .q([unit(9, None)])
+            .q([unit(9, None)])
+            .state();
+        svc_of(&state)
+            .update(Request::new(UpdateOrgUnitRequest {
+                id: 9,
+                allow_missing: Some(true),
+                data: Some(OrgUnit {
+                    name: Some("总部".into()),
+                    updated_by: Some(42),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 5);
+        assert!(stmts[0].0.contains("\"sys_org_units\""), "{}", stmts[0].0);
+        assert_eq!(stmts[1].0, "BEGIN");
+        assert!(
+            stmts[2].0.starts_with("INSERT INTO \"sys_org_units\""),
+            "{}",
+            stmts[2].0
+        );
+        // created_by takes updated_by's place on the create face.
+        assert!(has_bigint(&stmts[2].1, 42), "{:?}", stmts[2].1);
+
+        // allow_missing on an existing row is the ordinary update: every
+        // present column rides one UPDATE.
+        let full = OrgUnit {
+            name: Some("总部".into()),
+            code: Some("hq".into()),
+            status: Some(0),
+            r#type: Some(1),
+            parent_id: Some(2),
+            sort_order: Some(3),
+            leader_id: Some(7),
+            description: Some("d".into()),
+            remark: Some("r".into()),
+            external_id: Some("ext".into()),
+            is_legal_entity: Some(true),
+            registration_number: Some("reg".into()),
+            tax_id: Some("tax".into()),
+            legal_entity_org_id: Some(3),
+            address: Some("a".into()),
+            phone: Some("p".into()),
+            email: Some("e".into()),
+            timezone: Some("UTC".into()),
+            country: Some("CN".into()),
+            latitude: Some(1.5),
+            longitude: Some(2.5),
+            start_at: Some(ts()),
+            end_at: Some(ts()),
+            contact_user_id: Some(8),
+            ..Default::default()
+        };
+        let state = Script::new().q([unit(9, None)]).exec(1).state();
+        svc_of(&state)
+            .update(Request::new(UpdateOrgUnitRequest {
+                id: 9,
+                allow_missing: Some(true),
+                data: Some(full),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 2);
+        assert!(
+            stmts[1].0.starts_with("UPDATE \"sys_org_units\""),
+            "{}",
+            stmts[1].0
+        );
+        for column in [
+            "\"name\" = ",
+            "\"code\" = ",
+            "\"status\" = ",
+            "\"type\" = ",
+            "\"parent_id\" = ",
+            "\"sort_order\" = ",
+            "\"leader_id\" = ",
+            "\"description\" = ",
+            "\"remark\" = ",
+            "\"external_id\" = ",
+            "\"is_legal_entity\" = ",
+            "\"registration_number\" = ",
+            "\"tax_id\" = ",
+            "\"legal_entity_org_id\" = ",
+            "\"address\" = ",
+            "\"phone\" = ",
+            "\"email\" = ",
+            "\"timezone\" = ",
+            "\"country\" = ",
+            "\"latitude\" = ",
+            "\"longitude\" = ",
+            "\"start_at\" = ",
+            "\"end_at\" = ",
+            "\"contact_user_id\" = ",
+            "\"updated_at\" = ",
+        ] {
+            assert!(
+                stmts[1].0.contains(column),
+                "{column:?} missing from {}",
+                stmts[1].0
+            );
+        }
+        assert!(
+            has_string(&stmts[1].1, |s| s == "OFF") && has_string(&stmts[1].1, |s| s == "DIVISION"),
+            "{:?}",
+            stmts[1].1
+        );
+
+        // Without allow_missing the row is never probed: the UPDATE runs
+        // regardless of the row's existence.
+        let state = Script::new().exec(1).state();
+        svc_of(&state)
+            .update(Request::new(UpdateOrgUnitRequest {
+                id: 9,
+                data: Some(OrgUnit {
+                    name: Some("x".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 1);
+        // A failing write surfaces as Internal.
+        let err = svc
+            .update(Request::new(UpdateOrgUnitRequest {
+                id: 9,
+                data: Some(OrgUnit::default()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── delete ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn delete_sweeps_the_descendants_and_their_user_bindings() {
+        let svc = svc_of(&state_bare());
+        let del = |id: i64| {
+            Request::new(DeleteOrgUnitRequest {
+                query_by: Some(DeleteBy::Id(id)),
+            })
+        };
+        let err = svc
+            .delete(Request::new(DeleteOrgUnitRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        // A leaf: the walk answers nothing, then the two deletes.
+        let state = Script::new().none().exec(1).exec(1).state();
+        svc_of(&state).delete(del(4)).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 3);
+        assert!(
+            log[1].starts_with("DELETE FROM \"sys_user_org_units\""),
+            "{}",
+            log[1]
+        );
+        assert!(log[1].contains("\"org_unit_id\" IN ("), "{}", log[1]);
+        assert!(
+            log[2].starts_with("DELETE FROM \"sys_org_units\""),
+            "{}",
+            log[2]
+        );
+        // A branch: one walk level per depth, then the deletes.
+        let state = Script::new()
+            .q([unit(5, Some(4)), unit(6, Some(4))])
+            .q([unit(7, Some(5))])
+            .none()
+            .exec(1)
+            .exec(1)
+            .state();
+        svc_of(&state).delete(del(4)).await.unwrap();
+        assert_eq!(sql_log(&state.db).len(), 5);
+        // A failing walk, or a failing delete, surfaces as Internal.
+        let err = svc.delete(del(4)).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        let state = Script::new().none().state();
+        let err = svc_of(&state).delete(del(4)).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

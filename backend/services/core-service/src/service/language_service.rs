@@ -192,3 +192,261 @@ impl proto::proto::dict::service::v1::language_service_server::LanguageService f
     }
 }
 use crate::data::language_repo;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use proto::proto::dict::service::v1::delete_language_request::QueryBy;
+    use proto::proto::dict::service::v1::language_service_server::LanguageService as _;
+    use proto::proto::dict::service::v1::get_language_request::QueryBy as GetBy;
+    use proto::proto::dict::service::v1::{
+        BatchCreateLanguagesRequest, CreateLanguageRequest, DeleteLanguageRequest, GetLanguageRequest,
+        UpdateLanguageRequest,
+    };
+    use proto::proto::pagination::PagingRequest;
+    use std::sync::Arc;
+
+    fn row() -> sys_languages::Model {
+        sys_languages::Model {
+            id: 3,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: Some(1),
+            updated_by: None,
+            deleted_by: None,
+            sort_order: Some(5),
+            is_enabled: Some(true),
+            language_code: Some("zh-CN".into()),
+            language_name: Some("简体中文".into()),
+            native_name: None,
+            is_default: Some(true),
+        }
+    }
+
+    fn language_data() -> Option<proto::proto::dict::service::v1::Language> {
+        Some(proto::proto::dict::service::v1::Language {
+            language_code: Some("en".into()),
+            language_name: Some("English".into()),
+            sort_order: Some(2),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn list_maps_the_paged_rows_and_their_total() {
+        let state = Script::new().q([count_row(1)]).q([row()]).state();
+        let svc = LanguageService { state: Arc::clone(&state) };
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        assert_eq!(resp.items.len(), 1);
+        let item = &resp.items[0];
+        assert_eq!(item.id, Some(3));
+        assert_eq!(item.language_code.as_deref(), Some("zh-CN"));
+        assert_eq!(item.sort_order, Some(5));
+        assert!(item.is_default.unwrap());
+        // The count precedes the page select.
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("COUNT(*)"), "{}", log[0]);
+        assert!(log[1].starts_with("SELECT"), "{}", log[1]);
+        // The page query failing answers Internal.
+        let svc = LanguageService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn count_reads_the_aggregate() {
+        let svc = LanguageService {
+            state: Script::new().q([count_row(7)]).state(),
+        };
+        let resp = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.count, 7);
+        // The aggregate failing answers Internal.
+        let svc = LanguageService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_resolves_by_id_or_code_and_refuses_the_rest() {
+        let req = |q: Option<GetBy>| Request::new(GetLanguageRequest {
+            query_by: q,
+            ..Default::default()
+        });
+
+        let svc = LanguageService {
+            state: Script::new().q([row()]).state(),
+        };
+        let got = svc.get(req(Some(GetBy::Id(3)))).await.unwrap().into_inner();
+        assert_eq!(got.id, Some(3));
+        // The by-code lookup rides the language-code column.
+        let state = Script::new().q([row()]).state();
+        let svc = LanguageService { state: Arc::clone(&state) };
+        svc.get(req(Some(GetBy::Code("zh-CN".into())))).await.unwrap();
+        let log = sql_log(&state.db);
+        assert!(log[0].contains(r#""language_code""#), "{}", log[0]);
+        // No discriminator: a bad request.
+        let svc = LanguageService { state: state_bare() };
+        let err = svc.get(req(None)).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        // A miss is the not-found answer.
+        let svc = LanguageService {
+            state: Script::new().none().state(),
+        };
+        let err = svc.get(req(Some(GetBy::Id(9)))).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn create_inserts_and_requires_the_data() {
+        let svc = LanguageService { state: state_bare() };
+        let err = svc
+            .create(Request::new(CreateLanguageRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        // The insert answers through RETURNING (the PostgreSQL dialect).
+        let state = Script::new().q([row()]).state();
+        let svc = LanguageService { state: Arc::clone(&state) };
+        svc.create(Request::new(CreateLanguageRequest {
+            data: language_data(),
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("INSERT INTO \"sys_languages\""), "{}", log[0]);
+        // A failing insert surfaces as Internal.
+        let svc = LanguageService { state: state_bare() };
+        let err = svc
+            .create(Request::new(CreateLanguageRequest {
+                data: language_data(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn batch_create_inserts_each_item() {
+        let state = Script::new().q([row()]).q([row()]).state();
+        let svc = LanguageService { state: Arc::clone(&state) };
+        svc.batch_create(Request::new(BatchCreateLanguagesRequest {
+            items: vec![language_data().unwrap(), language_data().unwrap()],
+        }))
+        .await
+        .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 2);
+        // An empty batch writes nothing.
+        let state = Script::new().state();
+        let svc = LanguageService { state: Arc::clone(&state) };
+        svc.batch_create(Request::new(BatchCreateLanguagesRequest { items: vec![] }))
+            .await
+            .unwrap();
+        assert!(sql_log(&state.db).is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_patches_the_present_fields() {
+        let state = Script::new().q([row()]).q([row()]).state();
+        let svc = LanguageService { state: Arc::clone(&state) };
+        svc.update(Request::new(UpdateLanguageRequest {
+            id: 3,
+            data: Some(proto::proto::dict::service::v1::Language {
+                language_name: Some("Chinese".into()),
+                native_name: Some("中文".into()),
+                is_default: Some(true),
+                is_enabled: Some(false),
+                sort_order: Some(9),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains(r#"WHERE "sys_languages"."id" = $1"#), "{}", log[0]);
+        assert!(log[1].starts_with("UPDATE \"sys_languages\""), "{}", log[1]);
+        assert!(log[1].contains("\"language_name\""), "{}", log[1]);
+
+        // No data: still the timestamp-only write.
+        let state = Script::new().q([row()]).q([row()]).state();
+        let svc = LanguageService { state: Arc::clone(&state) };
+        svc.update(Request::new(UpdateLanguageRequest {
+            id: 3,
+            data: None,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 2);
+
+        // A missing row is not found.
+        let svc = LanguageService {
+            state: Script::new().none().state(),
+        };
+        let err = svc
+            .update(Request::new(UpdateLanguageRequest {
+                id: 3,
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn delete_requires_the_id_discriminator() {
+        let svc = LanguageService { state: state_bare() };
+        let err = svc
+            .delete(Request::new(DeleteLanguageRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+
+        let state = Script::new().exec(1).state();
+        let svc = LanguageService { state: Arc::clone(&state) };
+        svc.delete(Request::new(DeleteLanguageRequest {
+            query_by: Some(QueryBy::Id(3)),
+        }))
+        .await
+        .unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_languages\""));
+        // The statement failing surfaces as Internal.
+        let svc = LanguageService { state: state_bare() };
+        let err = svc
+            .delete(Request::new(DeleteLanguageRequest {
+                query_by: Some(QueryBy::Id(3)),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

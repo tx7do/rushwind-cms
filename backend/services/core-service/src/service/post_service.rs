@@ -545,3 +545,562 @@ pub(crate) async fn upsert_post_translation_row(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{
+        count_row, db_err, post, post_category, post_tag, post_translation, sql_log, state_bare,
+        Script,
+    };
+    use contentv1::delete_post_request::QueryBy as DeleteBy;
+    use contentv1::delete_post_translation_request::QueryBy as DeleteTranslationBy;
+    use contentv1::get_post_request::QueryBy;
+    use contentv1::post_service_server::PostService as _;
+    use contentv1::{
+        CreatePostRequest, CreatePostTranslationRequest, DeletePostRequest,
+        DeletePostTranslationRequest, GetPostRequest, PostTranslation, PostTranslationExistsRequest,
+        SearchPostsRequest, UpdatePostRequest, UpdatePostTranslationRequest,
+    };
+    use proto::proto::pagination::PagingRequest;
+    use std::collections::BTreeMap;
+
+    fn svc_of(state: &Arc<AppState>) -> PostService {
+        PostService {
+            state: Arc::clone(state),
+        }
+    }
+
+    fn search_hit(post_id: i64) -> BTreeMap<String, sea_orm::Value> {
+        BTreeMap::from([
+            ("post_id".to_string(), sea_orm::Value::BigInt(Some(post_id))),
+            (
+                "lang".to_string(),
+                sea_orm::Value::String(Some("zh-CN".to_string())),
+            ),
+            (
+                "title".to_string(),
+                sea_orm::Value::String(Some("标题".to_string())),
+            ),
+            (
+                "summary".to_string(),
+                sea_orm::Value::String(Some("摘要".to_string())),
+            ),
+        ])
+    }
+
+    #[tokio::test]
+    async fn list_maps_the_rows_with_their_relations() {
+        let state = Script::new()
+            .q([count_row(2)])
+            .q([post(1), post(2)])
+            .q([post_translation(10, 1)])
+            .q([post_category(11, 1, 7)])
+            .q([post_tag(12, 1, 9)])
+            .none()
+            .none()
+            .none()
+            .state();
+        let svc = svc_of(&state);
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 2);
+        let first = &resp.items[0];
+        assert_eq!(first.id, Some(1));
+        assert_eq!(first.status, Some(2)); // POST_STATUS_PUBLISHED
+        assert_eq!(first.available_languages, ["zh-CN"]);
+        assert_eq!(first.category_ids, [7]);
+        assert_eq!(first.tag_ids, [9]);
+        assert!(resp.items[1].translations.is_empty());
+        // The relations load per row, after the page.
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 8);
+        assert!(log[2].contains("\"post_translations\""), "{}", log[2]);
+        assert!(log[3].contains("\"post_categories\""), "{}", log[3]);
+        assert!(log[4].contains("\"post_tags\""), "{}", log[4]);
+        // The page query failing answers Internal.
+        let svc = svc_of(&Script::new().q_err(db_err()).state());
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_resolves_by_id_or_code_and_refuses_the_rest() {
+        let req = |q: Option<QueryBy>| {
+            Request::new(GetPostRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let state = Script::new()
+            .q([post(5)])
+            .q([post_translation(1, 5)])
+            .q([post_category(2, 5, 7)])
+            .q([post_tag(3, 5, 9)])
+            .state();
+        let got = svc_of(&state)
+            .get(req(Some(QueryBy::Id(5))))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(5));
+        assert_eq!(got.translations[0].title.as_deref(), Some("标题"));
+        assert_eq!(got.category_ids, [7]);
+
+        // The by-code lookup resolves the row first, then reloads it by id.
+        let state = Script::new()
+            .q([post(5)])
+            .q([post(5)])
+            .none()
+            .none()
+            .none()
+            .state();
+        svc_of(&state)
+            .get(req(Some(QueryBy::Code("post-5".into()))))
+            .await
+            .unwrap();
+
+        let svc = svc_of(&state_bare());
+        let err = svc.get(req(None)).await.unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+        // A code miss and an id miss are both not-found.
+        let err = svc_of(&Script::new().none().state())
+            .get(req(Some(QueryBy::Code("x".into()))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let err = svc_of(&Script::new().none().state())
+            .get(req(Some(QueryBy::Id(9))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn create_writes_the_row_then_the_translations_and_links() {
+        let data = || {
+            contentv1::Post {
+                status: Some(1), // DRAFT
+                code: Some("post-9".into()),
+                author_id: Some(7),
+                author_name: Some("admin".into()),
+                translations: vec![PostTranslation {
+                    language_code: Some("en".into()),
+                    title: Some("Hello".into()),
+                    ..Default::default()
+                }],
+                category_ids: vec![3],
+                tag_ids: vec![4],
+                ..Default::default()
+            }
+        };
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create(Request::new(CreatePostRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        // The post insert, one translation insert, one link insert per
+        // family (all through RETURNING), then the relations reload.
+        let state = Script::new()
+            .q([post(9)])
+            .q([post_translation(1, 9)])
+            .q([post_category(2, 9, 3)])
+            .q([post_tag(3, 9, 4)])
+            .q([post_translation(1, 9)])
+            .q([post_category(2, 9, 3)])
+            .q([post_tag(3, 9, 4)])
+            .state();
+        let svc = svc_of(&state);
+        let created = svc
+            .create(Request::new(CreatePostRequest { data: Some(data()) }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(created.id, Some(9));
+        assert_eq!(created.category_ids, [3]);
+        assert_eq!(created.tag_ids, [4]);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 7);
+        assert!(log[0].starts_with("INSERT INTO \"posts\""), "{}", log[0]);
+        assert!(
+            log[1].starts_with("INSERT INTO \"post_translations\""),
+            "{}",
+            log[1]
+        );
+        assert!(
+            log[2].starts_with("INSERT INTO \"post_categories\""),
+            "{}",
+            log[2]
+        );
+        assert!(
+            log[3].starts_with("INSERT INTO \"post_tags\""),
+            "{}",
+            log[3]
+        );
+        // A failing insert surfaces as Internal.
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create(Request::new(CreatePostRequest { data: Some(data()) }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn update_patches_and_upserts_the_embedded_translations() {
+        let state = Script::new()
+            .q([post(4)])
+            .q([post(4)])
+            .q([post_translation(1, 4)])
+            .q([post_translation(1, 4)])
+            .none()
+            .q([post_translation(2, 4)])
+            .q([post_translation(1, 4)])
+            .none()
+            .none()
+            .none()
+            .state();
+        let svc = svc_of(&state);
+        let updated = svc
+            .update(Request::new(UpdatePostRequest {
+                id: 4,
+                data: Some(contentv1::Post {
+                    status: Some(2),
+                    code: Some("post-4".into()),
+                    is_featured: Some(false),
+                    // The known language updates in place; a new one
+                    // inserts; the empty one is skipped.
+                    translations: vec![
+                        PostTranslation {
+                            language_code: Some("zh-CN".into()),
+                            title: Some("新".into()),
+                            ..Default::default()
+                        },
+                        PostTranslation {
+                            language_code: Some("".into()),
+                            ..Default::default()
+                        },
+                        PostTranslation {
+                            language_code: Some("en".into()),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(updated.status, Some(2));
+        let log = sql_log(&state.db);
+        // find, update, then per translation (find + write), then the reload.
+        assert_eq!(log.len(), 9);
+        assert!(log[1].starts_with("UPDATE \"posts\""), "{}", log[1]);
+        assert!(
+            log[2].contains(r#""post_translations"."post_id""#),
+            "{}",
+            log[2]
+        );
+        assert!(
+            log[3].starts_with("UPDATE \"post_translations\""),
+            "{}",
+            log[3]
+        );
+        assert!(
+            log[5].starts_with("INSERT INTO \"post_translations\""),
+            "{}",
+            log[5]
+        );
+        assert!(log[6].starts_with("SELECT"), "{}", log[6]);
+
+        // No data: the timestamp-only write.
+        let state = Script::new()
+            .q([post(4)])
+            .q([post(4)])
+            .none()
+            .none()
+            .none()
+            .state();
+        svc_of(&state)
+            .update(Request::new(UpdatePostRequest {
+                id: 4,
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        // A missing row is not found.
+        let err = svc_of(&Script::new().none().state())
+            .update(Request::new(UpdatePostRequest {
+                id: 4,
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn search_posts_maps_the_raw_rows() {
+        let state = Script::new().q([search_hit(5)]).state();
+        let svc = svc_of(&state);
+        let resp = svc
+            .search_posts(Request::new(SearchPostsRequest {
+                query: "标题".into(),
+                language: "zh-CN".into(),
+                page: 2,
+                page_size: 10,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        let hit = &resp.items[0];
+        assert_eq!(hit.post_id, 5);
+        assert_eq!(hit.language, "zh-CN");
+        assert_eq!(hit.title, "标题");
+        assert_eq!(hit.summary, "摘要");
+        assert!(hit.highlight_fragments.is_empty());
+        // The raw fallback rides the ILIKE join over published posts.
+        let log = sql_log(&state.db);
+        assert!(log[0].contains("ILIKE"), "{}", log[0]);
+        assert!(log[0].contains("FROM posts"), "{}", log[0]);
+
+        // No hits: an empty page.
+        let svc = svc_of(&Script::new().none().state());
+        let resp = svc
+            .search_posts(Request::new(SearchPostsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.items.is_empty());
+        assert_eq!(resp.total, 0);
+        // The query failing answers Internal.
+        let svc = svc_of(&Script::new().q_err(db_err()).state());
+        let err = svc
+            .search_posts(Request::new(SearchPostsRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn delete_requires_the_id_discriminator() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .delete(Request::new(DeletePostRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+        let state = Script::new().exec(1).state();
+        svc_of(&state)
+            .delete(Request::new(DeletePostRequest {
+                query_by: Some(DeleteBy::Id(4)),
+            }))
+            .await
+            .unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"posts\""));
+        // The statement failing surfaces as Internal.
+        let err = svc_of(&state_bare())
+            .delete(Request::new(DeletePostRequest {
+                query_by: Some(DeleteBy::Id(4)),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn translation_faces_count_get_and_write() {
+        // exists: the (post, language) count decides.
+        let svc = svc_of(&Script::new().q([count_row(1)]).state());
+        let resp = svc
+            .translation_exists(Request::new(PostTranslationExistsRequest {
+                post_id: 4,
+                language_code: "en".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.exists);
+        let svc = svc_of(&Script::new().q([count_row(0)]).state());
+        assert!(!svc
+            .translation_exists(Request::new(PostTranslationExistsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner()
+            .exists);
+
+        // get: a hit maps; a miss answers the empty message (a code query
+        // degrades to id 0).
+        let svc = svc_of(&Script::new().q([post_translation(3, 4)]).state());
+        let got = svc
+            .get_translation(Request::new(GetPostRequest {
+                query_by: Some(QueryBy::Id(4)),
+                locale: Some("zh-CN".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(3));
+        let svc = svc_of(&Script::new().none().state());
+        let got = svc
+            .get_translation(Request::new(GetPostRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got, PostTranslation::default());
+
+        // create: the data rides the repo (which validates); the happy
+        // path writes one row.
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create_translation(Request::new(
+                CreatePostTranslationRequest::default(),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+        let svc = svc_of(&Script::new().q([post_translation(9, 4)]).state());
+        let created = svc
+            .create_translation(Request::new(CreatePostTranslationRequest {
+                post_id: 4,
+                data: Some(PostTranslation {
+                    language_code: Some("en".into()),
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(created.id, Some(9));
+    }
+
+    #[tokio::test]
+    async fn translation_update_follows_the_allow_missing_switch() {
+        let update = |allow_missing: bool| {
+            Request::new(UpdatePostTranslationRequest {
+                id: 3,
+                allow_missing: Some(allow_missing),
+                data: Some(PostTranslation {
+                    post_id: Some(4),
+                    language_code: Some("zh-CN".into()),
+                    title: Some("T".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        // The guard.
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .update_translation(Request::new(UpdatePostTranslationRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+        // Missing translation without the switch: not found; with it: an
+        // insert.
+        let err = svc_of(&Script::new().q([count_row(0)]).state())
+            .update_translation(update(false))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let got = svc_of(&Script::new().q([count_row(0)]).q([post_translation(3, 4)]).state())
+            .update_translation(update(true))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(3));
+        // Present: the row by id updates; a vanished id is not found.
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([post_translation(3, 4)])
+            .q([post_translation(3, 4)])
+            .state();
+        let got = svc_of(&state)
+            .update_translation(update(false))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(3));
+        assert!(sql_log(&state.db)[2].starts_with("UPDATE \"post_translations\""));
+        let err = svc_of(&Script::new().q([count_row(1)]).none().state())
+            .update_translation(update(false))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn translation_delete_validates_the_query_forms() {
+        let del =
+            |q: Option<DeleteTranslationBy>| Request::new(DeletePostTranslationRequest { query_by: q });
+        let svc = svc_of(&state_bare());
+        let err = svc.delete_translation(del(None)).await.unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+        let err = svc_of(&state_bare())
+            .delete_translation(del(Some(DeleteTranslationBy::Id(0))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "id must be greater than 0");
+        let err = svc_of(&state_bare())
+            .delete_translation(del(Some(DeleteTranslationBy::Identifier(
+                contentv1::PostTranslationIdentifier {
+                    post_id: 0,
+                    language_code: "en".into(),
+                },
+            ))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "post id must be greater than 0");
+        let err = svc_of(&state_bare())
+            .delete_translation(del(Some(DeleteTranslationBy::Identifier(
+                contentv1::PostTranslationIdentifier {
+                    post_id: 4,
+                    language_code: "".into(),
+                },
+            ))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "language code is required");
+
+        // Both modes delete.
+        let state = Script::new().exec(1).exec(1).state();
+        svc_of(&state)
+            .delete_translation(del(Some(DeleteTranslationBy::Id(3))))
+            .await
+            .unwrap();
+        svc_of(&state)
+            .delete_translation(del(Some(DeleteTranslationBy::Identifier(
+                contentv1::PostTranslationIdentifier {
+                    post_id: 4,
+                    language_code: "en".into(),
+                },
+            ))))
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert!(
+            log[0].starts_with("DELETE FROM \"post_translations\""),
+            "{}",
+            log[0]
+        );
+        assert!(
+            log[1].starts_with("DELETE FROM \"post_translations\""),
+            "{}",
+            log[1]
+        );
+    }
+}

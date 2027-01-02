@@ -39,3 +39,91 @@ pub async fn delete_comments(db: &DatabaseConnection, id: i64) -> StatusResult<(
         .map_err(db_status)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{db_err, sql_log, Script};
+    use sea_orm::Set;
+
+    fn comment_row(id: i64) -> comments::Model {
+        comments::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(0),
+            content_type: Some("POST".into()),
+            object_id: Some(5),
+            content: Some("hello".into()),
+            author_id: None,
+            author_name: Some("guest".into()),
+            author_email: None,
+            author_url: None,
+            author_type: Some("GUEST".into()),
+            status: Some("PENDING".into()),
+            ip_address: None,
+            location: None,
+            user_agent: None,
+            detected_language: None,
+            is_spam: Some(false),
+            is_sticky: Some(false),
+            reply_to_id: None,
+            parent_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn comments_by_id_resolves_hit_miss_and_failure() {
+        let got = comments_by_id(&Script::new().q([comment_row(2)]).state().db, 2)
+            .await
+            .unwrap();
+        assert_eq!(got.content.as_deref(), Some("hello"));
+        let err = comments_by_id(&Script::new().none().state().db, 2)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "comments not found")
+        );
+        let err = comments_by_id(&Script::new().q_err(db_err()).state().db, 2)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn the_crud_faces_write_the_comments_table() {
+        let state = Script::new()
+            .q([comment_row(2)])
+            .q([comment_row(2)])
+            .exec(1)
+            .state();
+        insert_comments(
+            &state.db,
+            comments::ActiveModel {
+                content: Set(Some("hello".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut a: comments::ActiveModel = comment_row(2).into();
+        a.content = Set(Some("edited".into()));
+        update_comments(&state.db, a).await.unwrap();
+        delete_comments(&state.db, 2).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 3);
+        assert!(log[0].starts_with("INSERT INTO \"comments\""), "{}", log[0]);
+        assert!(log[1].starts_with("UPDATE \"comments\""), "{}", log[1]);
+        assert!(log[2].starts_with("DELETE FROM \"comments\""), "{}", log[2]);
+        // A failing write surfaces as Internal.
+        let err = insert_comments(&Script::new().state().db, Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

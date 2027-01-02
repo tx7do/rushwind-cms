@@ -36,3 +36,96 @@ pub async fn delete_sites(db: &DatabaseConnection, id: i64) -> StatusResult<()> 
         .map_err(db_status)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+    use sea_orm::Set;
+
+    fn site(id: i64) -> sites::Model {
+        sites::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(2),
+            name: Some(format!("site-{id}")),
+            slug: Some(format!("s{id}")),
+            domain: Some("example.com".into()),
+            alternate_domains: None,
+            is_default: Some(true),
+            status: Some("SITE_STATUS_ACTIVE".into()),
+            default_locale: Some("zh-CN".into()),
+            template: None,
+            theme: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn sites_by_id_answers_the_row_or_the_labelled_not_found() {
+        let state = Script::new().q([site(5)]).state();
+        let got = sites_by_id(&state.db, 5).await.unwrap();
+        assert_eq!((got.id, got.slug.as_deref()), (5, Some("s5")));
+        assert!(sql_log(&state.db)[0].contains(r#""sites"."id" = $1"#));
+        let state = Script::new().none().state();
+        let err = sites_by_id(&state.db, 5).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "sites not found")
+        );
+        let err = sites_by_id(&state_bare().db, 5).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_update_and_delete_speak_the_expected_statements() {
+        let fresh = sites::ActiveModel {
+            name: Set(Some("主站".into())),
+            status: Set(Some("SITE_STATUS_ACTIVE".into())),
+            ..Default::default()
+        };
+        let state = Script::new().q([site(5)]).state();
+        let inserted = insert_sites(&state.db, fresh.clone()).await.unwrap();
+        assert_eq!(inserted.id, 5);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("INSERT INTO \"sites\""), "{}", log[0]);
+        let err = insert_sites(&state_bare().db, fresh).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let state = Script::new().q([site(5)]).state();
+        let updated = update_sites(
+            &state.db,
+            sites::ActiveModel {
+                theme: Set(Some("dark".into())),
+                ..site(5).into()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.id, 5);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("UPDATE \"sites\""), "{}", log[0]);
+        let err = update_sites(
+            &state_bare().db,
+            sites::ActiveModel {
+                theme: Set(Some("dark".into())),
+                ..site(5).into()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let state = Script::new().exec(1).state();
+        delete_sites(&state.db, 5).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sites\""));
+        let err = delete_sites(&state_bare().db, 5).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

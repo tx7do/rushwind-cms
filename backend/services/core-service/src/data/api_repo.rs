@@ -65,3 +65,108 @@ pub async fn apis_enabled_by_operation(
         .await
         .map_err(db_status)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+
+    fn api(id: i64) -> sys_apis::Model {
+        sys_apis::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            status: "ON".into(),
+            tenant_id: Some(0),
+            description: None,
+            module: Some("task".into()),
+            module_description: None,
+            operation: Some(format!("core.task.api{id}")),
+            path: Some(format!("/p{id}")),
+            method: Some("GET".into()),
+            scope: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn apis_by_id_hits_misses_and_fails() {
+        let state = Script::new().q([api(1)]).state();
+        let got = apis_by_id(&state.db, 1).await.unwrap();
+        assert_eq!(got.id, 1);
+
+        let state = Script::new().none().state();
+        let err = apis_by_id(&state.db, 9).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "apis not found")
+        );
+        let err = apis_by_id(&state_bare().db, 1).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_and_update_ride_the_returning_queue() {
+        let state = Script::new().q([api(2)]).state();
+        let got = insert_apis(
+            &state.db,
+            sys_apis::ActiveModel {
+                operation: sea_orm::Set(Some("op".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.id, 2);
+        assert!(sql_log(&state.db)[0].starts_with("INSERT INTO \"sys_apis\""));
+        let err = insert_apis(&state_bare().db, Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let mut ret = api(3);
+        ret.path = Some("/new".into());
+        let state = Script::new().q([ret]).state();
+        let mut a: sys_apis::ActiveModel = api(3).into();
+        a.path = sea_orm::Set(Some("/new".into()));
+        let got = update_apis(&state.db, a).await.unwrap();
+        assert_eq!(got.path.as_deref(), Some("/new"));
+        assert!(sql_log(&state.db)[0].starts_with("UPDATE \"sys_apis\""));
+    }
+
+    #[tokio::test]
+    async fn delete_apis_sweeps_one_row() {
+        let state = Script::new().exec(1).state();
+        delete_apis(&state.db, 1).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_apis\""));
+        let err = delete_apis(&state_bare().db, 1).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn apis_by_operation_answers_the_optional_hit() {
+        let state = Script::new().q([api(4)]).state();
+        let got = apis_by_operation(&state.db, "core.task.api4").await.unwrap();
+        assert_eq!(got.map(|r| r.id), Some(4));
+        assert!(sql_log(&state.db)[0].contains("\"operation\""));
+
+        let state = Script::new().none().state();
+        let got = apis_by_operation(&state.db, "missing").await.unwrap();
+        assert!(got.is_none());
+        let err = apis_by_operation(&state_bare().db, "op").await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn apis_enabled_by_operation_lists_the_enabled_set() {
+        let state = Script::new().q([api(1), api(2)]).state();
+        let got = apis_enabled_by_operation(&state.db).await.unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(sql_log(&state.db)[0].contains("sys_apis"));
+        let err = apis_enabled_by_operation(&state_bare().db).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

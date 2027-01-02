@@ -28,3 +28,5 @@ base64 = "0.22"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }
+# The scripted mock database of the login-chain tests.
+sea-orm = { workspace = true, features = ["mock"] }

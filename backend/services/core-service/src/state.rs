@@ -116,6 +116,43 @@ impl AppState {
     }
 }
 
+/// The in-process assembly of [`AppState`] — the same engines
+/// [`AppState::connect`](AppState::connect) builds, over a caller-supplied
+/// database and Redis manager (the test fixtures script a mock database
+/// and a lazy manager that is never dialed).
+#[cfg(test)]
+impl AppState {
+    pub fn for_tests(cfg: Config, db: DatabaseConnection, redis: ConnectionManager) -> Self {
+        let jwt = rushwind_authn_jwt::JwtAuthenticator::new(
+            rushwind_authn_jwt::JwtOptions::new()
+                .with_algorithm("HS256")
+                .expect("HS256 is a declared algorithm")
+                .with_key(cfg.jwt_key.as_bytes()),
+        );
+        let admin_tokens = TokenStore::new(
+            redis.clone(),
+            ClientType::Admin,
+            cfg.admin_access_secs,
+            cfg.admin_refresh_secs,
+        );
+        let app_tokens = TokenStore::new(
+            redis.clone(),
+            ClientType::App,
+            cfg.app_access_secs,
+            cfg.app_refresh_secs,
+        );
+        Self {
+            cfg,
+            db,
+            redis,
+            jwt,
+            admin_tokens,
+            app_tokens,
+            oss: None,
+        }
+    }
+}
+
 /// The tonic Status form of a DB failure.
 pub fn db_status(e: sea_orm::DbErr) -> tonic::Status {
     tonic::Status::internal(format!("db: {e}"))

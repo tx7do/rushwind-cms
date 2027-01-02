@@ -345,3 +345,225 @@ mod tests {
         assert_eq!(p.processing_status, None);
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use mediav1::delete_media_asset_request::QueryBy;
+    use mediav1::media_asset_service_server::MediaAssetService as _;
+    use mediav1::{
+        CreateMediaAssetRequest, DeleteMediaAssetRequest, GetMediaAssetRequest,
+        UpdateMediaAssetRequest,
+    };
+    use proto::proto::pagination::PagingRequest;
+
+    fn svc_of(state: &Arc<AppState>) -> MediaAssetService {
+        MediaAssetService {
+            state: Arc::clone(state),
+        }
+    }
+
+    /// A media row; `r#type` / `processing_status` are the raw varchars.
+    fn asset_row(id: i64) -> media_assets::Model {
+        media_assets::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(1),
+            filename: Some("cover.png".into()),
+            r#type: Some("ASSET_TYPE_IMAGE".into()),
+            mime_type: Some("image/png".into()),
+            size: Some(2048),
+            storage_path: Some("/tmp/cover.png".into()),
+            url: None,
+            width: Some(640),
+            height: Some(480),
+            duration: None,
+            alt_text: None,
+            title: None,
+            caption: None,
+            processing_status: Some("PROCESSING_STATUS_COMPLETED".into()),
+            processing_error: None,
+            file_hash: None,
+            folder_id: None,
+            file_id: None,
+            reference_count: Some(3),
+            is_private: Some(false),
+        }
+    }
+
+    #[tokio::test]
+    async fn list_maps_the_paged_rows_and_their_total() {
+        let state = Script::new().q([count_row(1)]).q([asset_row(4)]).state();
+        let svc = svc_of(&state);
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        let item = &resp.items[0];
+        assert_eq!(item.id, Some(4));
+        assert_eq!(
+            item.r#type,
+            Some(mediav1::media_asset::AssetType::Image as i32)
+        );
+        assert_eq!(
+            item.processing_status,
+            Some(mediav1::media_asset::ProcessingStatus::Completed as i32)
+        );
+        assert_eq!(item.size, Some(2048));
+        // The page query failing answers Internal.
+        let svc = svc_of(&Script::new().q_err(db_err()).state());
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_resolves_the_row_or_not_found() {
+        let got = svc_of(&Script::new().q([asset_row(4)]).state())
+            .get(Request::new(GetMediaAssetRequest {
+                id: 4,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(4));
+        assert_eq!(got.filename.as_deref(), Some("cover.png"));
+        let err = svc_of(&Script::new().none().state())
+            .get(Request::new(GetMediaAssetRequest {
+                id: 4,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "media assets not found")
+        );
+    }
+
+    #[tokio::test]
+    async fn create_requires_the_data_and_writes_the_row() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create(Request::new(CreateMediaAssetRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        // The enum ordinals store their varchar names; the insert rides
+        // RETURNING.
+        let state = Script::new().q([asset_row(9)]).state();
+        let svc = svc_of(&state);
+        let created = svc
+            .create(Request::new(CreateMediaAssetRequest {
+                data: Some(mediav1::MediaAsset {
+                    filename: Some("cover.png".into()),
+                    r#type: Some(mediav1::media_asset::AssetType::Image as i32),
+                    mime_type: Some("image/png".into()),
+                    size: Some(2048),
+                    processing_status: Some(
+                        mediav1::media_asset::ProcessingStatus::Completed as i32,
+                    ),
+                    is_private: Some(false),
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(created.id, Some(9));
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("INSERT INTO \"media_assets\""),
+            "{}",
+            log[0]
+        );
+        // A failing insert surfaces as Internal.
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create(Request::new(CreateMediaAssetRequest {
+                data: Some(mediav1::MediaAsset::default()),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn update_patches_the_present_fields() {
+        let state = Script::new().q([asset_row(4)]).q([asset_row(4)]).state();
+        let svc = svc_of(&state);
+        let updated = svc
+            .update(Request::new(UpdateMediaAssetRequest {
+                id: 4,
+                data: Some(mediav1::MediaAsset {
+                    title: Some("封面".into()),
+                    alt_text: Some("a photo".into()),
+                    size: Some(4096),
+                    processing_status: Some(mediav1::media_asset::ProcessingStatus::Failed as i32),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(updated.reference_count, Some(3)); // the RETURNING row
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains(r#""media_assets"."id" = $1"#), "{}", log[0]);
+        assert!(log[1].starts_with("UPDATE \"media_assets\""), "{}", log[1]);
+        assert!(log[1].contains("\"title\""), "{}", log[1]);
+
+        // A missing row is not found.
+        let svc = svc_of(&Script::new().none().state());
+        let err = svc
+            .update(Request::new(UpdateMediaAssetRequest {
+                id: 4,
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn delete_requires_the_id_discriminator() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .delete(Request::new(DeleteMediaAssetRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+
+        let state = Script::new().exec(1).state();
+        let svc = svc_of(&state);
+        svc.delete(Request::new(DeleteMediaAssetRequest {
+            query_by: Some(QueryBy::Id(4)),
+        }))
+        .await
+        .unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"media_assets\""));
+        // The statement failing surfaces as Internal.
+        let err = svc_of(&state_bare())
+            .delete(Request::new(DeleteMediaAssetRequest {
+                query_by: Some(QueryBy::Id(4)),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

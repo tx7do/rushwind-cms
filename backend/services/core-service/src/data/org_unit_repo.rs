@@ -62,3 +62,162 @@ pub async fn org_unit_descendant_ids(db: &DatabaseConnection, root: i64) -> Stat
     }
     Ok(ids)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+    use sea_orm::Set;
+
+    /// An org-unit row under tenant 3; `parent_id` drives the tree walk.
+    fn unit(id: i64, parent_id: Option<i64>) -> sys_org_units::Model {
+        sys_org_units::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            status: "ON".into(),
+            sort_order: None,
+            tenant_id: Some(3),
+            remark: None,
+            description: None,
+            path: Some(format!("/{id}/")),
+            name: format!("unit-{id}"),
+            code: None,
+            leader_id: None,
+            r#type: "DEPARTMENT".into(),
+            business_scopes: None,
+            external_id: None,
+            is_legal_entity: None,
+            registration_number: None,
+            tax_id: None,
+            legal_entity_org_id: None,
+            address: None,
+            phone: None,
+            email: None,
+            timezone: None,
+            country: None,
+            latitude: None,
+            longitude: None,
+            start_at: None,
+            end_at: None,
+            contact_user_id: None,
+            permission_tags: None,
+            parent_id,
+        }
+    }
+
+    #[tokio::test]
+    async fn org_units_by_id_answers_the_row_or_the_labelled_not_found() {
+        let state = Script::new().q([unit(4, Some(1))]).state();
+        let got = org_units_by_id(&state.db, 4).await.unwrap();
+        assert_eq!((got.id, got.name.as_str()), (4, "unit-4"));
+        assert!(sql_log(&state.db)[0].contains(r#""sys_org_units"."id" = $1"#));
+        let state = Script::new().none().state();
+        let err = org_units_by_id(&state.db, 4).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "org units not found")
+        );
+        let err = org_units_by_id(&state_bare().db, 4).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_update_and_delete_speak_the_expected_statements() {
+        let fresh = sys_org_units::ActiveModel {
+            name: Set("研发部".into()),
+            status: Set("ON".into()),
+            r#type: Set("DEPARTMENT".into()),
+            ..Default::default()
+        };
+        let state = Script::new().q([unit(4, None)]).state();
+        let inserted = insert_org_units(&state.db, fresh.clone()).await.unwrap();
+        assert_eq!(inserted.id, 4);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_org_units\""),
+            "{}",
+            log[0]
+        );
+        let err = insert_org_units(&state_bare().db, fresh).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        // The tree-path backfill is the canonical update.
+        let state = Script::new().q([unit(4, Some(1))]).state();
+        let updated = update_org_units(
+            &state.db,
+            sys_org_units::ActiveModel {
+                path: Set(Some("/1/4/".into())),
+                ..unit(4, Some(1)).into()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.id, 4);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("UPDATE \"sys_org_units\""), "{}", log[0]);
+        let err = update_org_units(
+            &state_bare().db,
+            sys_org_units::ActiveModel {
+                path: Set(Some("/1/4/".into())),
+                ..unit(4, Some(1)).into()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let state = Script::new().exec(1).state();
+        delete_org_units(&state.db, 4).await.unwrap();
+        assert!(
+            sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_org_units\""),
+            "the delete is a plain exec"
+        );
+        let err = delete_org_units(&state_bare().db, 4).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn descendant_ids_walk_the_tree_level_by_level() {
+        // Two levels below the root: one statement per level, the empty
+        // answer ends the walk. The root itself stays out of the answer.
+        let state = Script::new()
+            .q([unit(2, Some(1)), unit(3, Some(1))])
+            .q([unit(4, Some(2))])
+            .none()
+            .state();
+        let ids = org_unit_descendant_ids(&state.db, 1).await.unwrap();
+        assert_eq!(ids, [2, 3, 4]);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 3);
+        assert!(log[0].contains("\"parent_id\" IN ("), "{}", log[0]);
+
+        // A leaf: the first level answers nothing.
+        let state = Script::new().none().state();
+        assert!(org_unit_descendant_ids(&state.db, 7)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // A malformed row pointing the root at itself is skipped — the
+        // walk ends instead of looping.
+        let state = Script::new().q([unit(1, Some(1))]).state();
+        assert!(org_unit_descendant_ids(&state.db, 1)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(sql_log(&state.db).len(), 1);
+
+        // A failing walk surfaces as Internal.
+        let err = org_unit_descendant_ids(&state_bare().db, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

@@ -298,14 +298,24 @@ impl TokenStore {
 mod tests {
     use super::*;
 
-    /// Live-Redis pin for the store faces (the key families, the
-    /// whitelist, the verify-and-revoke rotation, the blacklist, the
-    /// scans). Skips unless `RUSHWIND_TEST_REDIS_URL` carries a DSN — CI
-    /// runs without one and passes vacuously.
-    async fn redis_of() -> Option<ConnectionManager> {
-        let url = std::env::var("RUSHWIND_TEST_REDIS_URL").ok()?;
-        let client = redis::Client::open(url).ok()?;
-        client.get_connection_manager().await.ok()
+    /// The store faces (the key families, the whitelist, the
+    /// verify-and-revoke rotation, the blacklist, the scans) over a
+    /// live store: an env-pinned Redis wins, else the in-process fake.
+    /// A live store for the faces under test: an env-pinned Redis wins
+    /// (`RUSHWIND_TEST_REDIS_URL`), otherwise the in-process fake
+    /// (the exact command surface these faces use).
+    async fn redis_of() -> ConnectionManager {
+        if let Ok(url) = std::env::var("RUSHWIND_TEST_REDIS_URL") {
+            if let Ok(client) = redis::Client::open(url) {
+                if let Ok(conn) = client.get_connection_manager().await {
+                    return conn;
+                }
+            }
+        }
+        testkit::fake_redis::FakeRedis::start()
+            .await
+            .manager()
+            .await
     }
 
     /// A per-run user id. The scan-based faces walk
@@ -366,10 +376,7 @@ mod tests {
 
     #[tokio::test]
     async fn pair_registration_whitelist_and_rotation() {
-        let Some(redis) = redis_of().await else {
-            eprintln!("skipped: RUSHWIND_TEST_REDIS_URL not set");
-            return;
-        };
+        let redis = redis_of().await;
         let uid = test_uid();
         let jti = test_jti();
         let admin = TokenStore::new(redis.clone(), ClientType::Admin, 60, 120);
@@ -444,10 +451,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_disabled_refresh_expiry_stores_no_refresh_row() {
-        let Some(redis) = redis_of().await else {
-            eprintln!("skipped: RUSHWIND_TEST_REDIS_URL not set");
-            return;
-        };
+        let redis = redis_of().await;
         let uid = test_uid();
         let jti = test_jti();
         // The app profile: refresh expiry 0s.
@@ -489,10 +493,7 @@ mod tests {
 
     #[tokio::test]
     async fn blacklist_and_the_by_jti_revoke() {
-        let Some(redis) = redis_of().await else {
-            eprintln!("skipped: RUSHWIND_TEST_REDIS_URL not set");
-            return;
-        };
+        let redis = redis_of().await;
         let uid = test_uid();
         let jti = test_jti();
         let admin = TokenStore::new(redis.clone(), ClientType::Admin, 60, 120);
@@ -535,10 +536,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_scans_walk_the_user_family_only() {
-        let Some(redis) = redis_of().await else {
-            eprintln!("skipped: RUSHWIND_TEST_REDIS_URL not set");
-            return;
-        };
+        let redis = redis_of().await;
         let uid = test_uid();
         let (a, b, c) = (test_jti(), test_jti(), test_jti());
         let admin = TokenStore::new(redis.clone(), ClientType::Admin, 60, 120);

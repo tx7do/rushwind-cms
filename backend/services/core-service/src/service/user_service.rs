@@ -54,9 +54,9 @@ const DEFAULT_ADMIN_USER_NAME: &str = "admin";
 /// 关联 id 收集：单值并入复数集（>0 才收、重复去重）——参照的
 /// CreateWithTx/Update 收集语义。
 fn merge_relation_ids(plural: &[i64], singular: Option<i64>) -> Vec<i64> {
-    let mut ids = plural.to_vec();
-    if let Some(id) = singular.filter(|v| *v > 0) {
-        if !ids.contains(&id) {
+    let mut ids = Vec::new();
+    for id in plural.iter().copied().chain(singular) {
+        if id > 0 && !ids.contains(&id) {
             ids.push(id);
         }
     }
@@ -619,5 +619,1159 @@ impl identityv1::user_service_server::UserService for UserService {
         Ok(Response::new(identityv1::UserExistsResponse {
             exist: row.is_some(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use identityv1::delete_user_request::QueryBy as DeleteBy;
+    use identityv1::get_user_request::QueryBy as GetBy;
+    use identityv1::user_exists_request::QueryBy as ExistsBy;
+    use identityv1::user_service_server::UserService as _;
+    use identityv1::{
+        CreateUserRequest, DeleteUserRequest, GetUserRequest, UpdateUserRequest, UserExistsRequest,
+    };
+    use proto::proto::pagination::PagingRequest;
+
+    // ── the fixtures ──────────────────────────────────────────────────
+
+    fn user(id: i64) -> sys_users::Model {
+        sys_users::Model {
+            id,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            remark: None,
+            tenant_id: Some(2),
+            username: Some(format!("user{id}")),
+            nickname: Some("昵称".into()),
+            realname: None,
+            email: None,
+            mobile: None,
+            telephone: None,
+            avatar: None,
+            address: None,
+            region: None,
+            description: None,
+            gender: Some("MALE".into()),
+            last_login_at: None,
+            last_login_ip: None,
+            locked_until: None,
+            status: Some("NORMAL".into()),
+        }
+    }
+
+    fn role(id: i64, code: &str, name: &str) -> sys_roles::Model {
+        sys_roles::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            remark: None,
+            description: None,
+            sort_order: None,
+            tenant_id: Some(2),
+            status: "ON".into(),
+            name: Some(name.into()),
+            code: Some(code.into()),
+            is_protected: false,
+            r#type: "SYSTEM".into(),
+            parent_id: None,
+        }
+    }
+
+    fn org_unit(id: i64, name: &str) -> sys_org_units::Model {
+        sys_org_units::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            status: "ON".into(),
+            sort_order: None,
+            tenant_id: Some(2),
+            remark: None,
+            description: None,
+            path: Some(format!("/{id}/")),
+            name: name.into(),
+            code: None,
+            leader_id: None,
+            r#type: "DEPARTMENT".into(),
+            business_scopes: None,
+            external_id: None,
+            is_legal_entity: None,
+            registration_number: None,
+            tax_id: None,
+            legal_entity_org_id: None,
+            address: None,
+            phone: None,
+            email: None,
+            timezone: None,
+            country: None,
+            latitude: None,
+            longitude: None,
+            start_at: None,
+            end_at: None,
+            contact_user_id: None,
+            permission_tags: None,
+            parent_id: None,
+        }
+    }
+
+    fn position(id: i64, name: &str) -> sys_positions::Model {
+        sys_positions::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            sort_order: None,
+            remark: None,
+            tenant_id: Some(2),
+            status: "ON".into(),
+            name: name.into(),
+            code: format!("pos-{id}"),
+            org_unit_id: 21,
+            reports_to_position_id: None,
+            description: None,
+            job_family: None,
+            job_grade: None,
+            level: None,
+            headcount: 0,
+            is_key_position: false,
+            r#type: "REGULAR".into(),
+            start_at: None,
+            end_at: None,
+        }
+    }
+
+    fn tenant(id: i64, name: &str) -> sys_tenants::Model {
+        sys_tenants::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            remark: None,
+            name: Some(name.into()),
+            code: Some(format!("t{id}")),
+            logo_url: None,
+            domain: None,
+            industry: None,
+            admin_user_id: None,
+            status: Some("ON".into()),
+            r#type: None,
+            audit_status: None,
+            subscription_at: None,
+            unsubscribe_at: None,
+            subscription_plan: None,
+            expired_at: None,
+        }
+    }
+
+    fn user_role(id: i64, user_id: i64, role_id: i64) -> sys_user_roles::Model {
+        sys_user_roles::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(2),
+            user_id,
+            role_id,
+            start_at: None,
+            end_at: None,
+            assigned_at: None,
+            assigned_by: None,
+            is_primary: true,
+            status: "ACTIVE".into(),
+        }
+    }
+
+    fn user_org_unit(id: i64, user_id: i64, org_unit_id: i64) -> sys_user_org_units::Model {
+        sys_user_org_units::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(2),
+            remark: None,
+            user_id,
+            org_unit_id,
+            position_id: None,
+            start_at: None,
+            end_at: None,
+            assigned_at: None,
+            assigned_by: None,
+            is_primary: true,
+            status: Some("ACTIVE".into()),
+        }
+    }
+
+    fn user_position(id: i64, user_id: i64, position_id: i64) -> sys_user_positions::Model {
+        sys_user_positions::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(2),
+            remark: None,
+            user_id,
+            position_id,
+            is_primary: Some(true),
+            start_at: None,
+            end_at: None,
+            assigned_at: None,
+            assigned_by: None,
+            status: "ACTIVE".into(),
+        }
+    }
+
+    fn credential(id: i64, user_id: i64) -> sys_user_credentials::Model {
+        sys_user_credentials::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            tenant_id: Some(2),
+            user_id: Some(user_id),
+            identity_type: Some("USERNAME".into()),
+            identifier: Some("x".into()),
+            credential_type: Some("PASSWORD_HASH".into()),
+            credential: Some("hash".into()),
+            is_primary: Some(true),
+            status: Some("ENABLED".into()),
+            extra_info: None,
+            provider: None,
+            provider_account_id: None,
+            activate_token_hash: None,
+            activate_token_expires_at: None,
+            activate_token_used_at: None,
+            reset_token_hash: None,
+            reset_token_expires_at: None,
+            reset_token_used_at: None,
+        }
+    }
+
+    fn svc_of(state: &Arc<AppState>) -> UserService {
+        UserService {
+            state: Arc::clone(state),
+        }
+    }
+
+    /// The statements executed so far as (sql, bound values), in order —
+    /// drains the log.
+    fn statements(db: &sea_orm::DatabaseConnection) -> Vec<(String, Vec<sea_orm::Value>)> {
+        db.clone()
+            .into_transaction_log()
+            .iter()
+            .flat_map(|t| t.statements())
+            .map(|s| {
+                (
+                    s.sql.to_string(),
+                    s.values.clone().map(|v| v.0).unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    fn has_string(values: &[sea_orm::Value], pred: impl Fn(&str) -> bool) -> bool {
+        values.iter().any(|v| match v {
+            sea_orm::Value::String(Some(s)) => pred(s),
+            _ => false,
+        })
+    }
+
+    // ── the private helpers ───────────────────────────────────────────
+
+    #[test]
+    fn merge_relation_ids_joins_the_singular_id_when_positive_and_new() {
+        assert_eq!(merge_relation_ids(&[2, 1], Some(3)), [2, 1, 3]);
+        assert_eq!(merge_relation_ids(&[2, 1], Some(1)), [2, 1]);
+        assert_eq!(merge_relation_ids(&[2, 1], Some(0)), [2, 1]);
+        assert_eq!(merge_relation_ids(&[2, 1], Some(-5)), [2, 1]);
+        assert_eq!(merge_relation_ids(&[2, 1], None), [2, 1]);
+        assert_eq!(merge_relation_ids(&[], Some(3)), [3]);
+    }
+
+    #[test]
+    fn user_proto_maps_the_columns_and_reads_any_gender_as_male() {
+        let p = user_proto(user(7));
+        assert_eq!(p.id, Some(7));
+        assert_eq!(p.tenant_id, Some(2));
+        assert_eq!(p.username.as_deref(), Some("user7"));
+        assert_eq!(p.nickname.as_deref(), Some("昵称"));
+        assert_eq!(p.gender, Some(1));
+        // The view reads as NORMAL whatever the column carries.
+        assert_eq!(p.status, Some(1));
+        assert!(p.created_at.is_none());
+        assert!(p.last_login_at.is_none());
+        assert_eq!(
+            user_proto(sys_users::Model {
+                gender: None,
+                ..user(7)
+            })
+            .gender,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_helpers_leave_the_bindings_alone_on_an_empty_set() {
+        let state = Script::new().state();
+        let txn = state.db.begin().await.unwrap();
+        sync_org_units(&txn, 2, 7, &[]).await.unwrap();
+        sync_positions(&txn, 2, 7, &[]).await.unwrap();
+        assert!(sql_log(&state.db).is_empty(), "no statement ran");
+    }
+
+    // ── list / count ──────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn list_assembles_the_relation_views() {
+        // The first user carries a role, an org unit, a position and a
+        // tenant; the second has nothing bound and no tenant.
+        let state = Script::new()
+            .q([count_row(2)])
+            .q([
+                user(7),
+                sys_users::Model {
+                    tenant_id: None,
+                    ..user(8)
+                },
+            ])
+            .q([user_role(1, 7, 11)])
+            .q([user_org_unit(1, 7, 21)])
+            .q([user_position(1, 7, 31)])
+            .q([role(11, "editor", "编辑")])
+            .q([org_unit(21, "研发部")])
+            .q([position(31, "工程师")])
+            .q([tenant(2, "ACME")])
+            .state();
+        let resp = svc_of(&state)
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 2);
+        let (first, second) = (&resp.items[0], &resp.items[1]);
+        assert_eq!(first.id, Some(7));
+        assert_eq!(first.username.as_deref(), Some("user7"));
+        assert_eq!(first.gender, Some(1));
+        assert_eq!(first.status, Some(1));
+        assert_eq!(first.role_ids, [11]);
+        assert_eq!(first.roles, ["editor"]);
+        assert_eq!(first.role_names, ["编辑"]);
+        assert_eq!(first.org_unit_ids, [21]);
+        assert_eq!(first.org_unit_names, ["研发部"]);
+        assert_eq!(first.position_ids, [31]);
+        assert_eq!(first.position_names, ["工程师"]);
+        assert_eq!(first.tenant_name.as_deref(), Some("ACME"));
+        assert!(second.role_ids.is_empty());
+        assert!(second.org_unit_names.is_empty());
+        assert!(second.position_names.is_empty());
+        assert_eq!(second.tenant_name, None);
+        assert_eq!(second.gender, Some(1));
+        // count, page, the three binding batches, then the four name lookups.
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 9);
+        for (i, table) in [
+            (2, "\"sys_user_roles\""),
+            (3, "\"sys_user_org_units\""),
+            (4, "\"sys_user_positions\""),
+            (5, "\"sys_roles\""),
+            (6, "\"sys_org_units\""),
+            (7, "\"sys_positions\""),
+            (8, "\"sys_tenants\""),
+        ] {
+            assert!(log[i].contains(table), "{}", log[i]);
+        }
+
+        // A binding that points at a deleted role keeps the id and loses
+        // the name; a nameless tenant reads as no tenant.
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([sys_users::Model {
+                tenant_id: None,
+                ..user(7)
+            }])
+            .q([user_role(1, 7, 99)])
+            .none()
+            .none()
+            .none()
+            .state();
+        let resp = svc_of(&state)
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.items[0].role_ids, [99]);
+        assert!(resp.items[0].roles.is_empty());
+        assert!(resp.items[0].role_names.is_empty());
+        assert_eq!(resp.items[0].tenant_name, None);
+
+        // no_paging skips the count: the total is the page length.
+        let state = Script::new()
+            .q([user(7)])
+            .none()
+            .none()
+            .none()
+            .q([tenant(2, "ACME")])
+            .state();
+        let resp = svc_of(&state)
+            .list(Request::new(PagingRequest {
+                no_paging: Some(true),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        assert_eq!(sql_log(&state.db).len(), 5);
+
+        // An empty page never queries the relations.
+        let state = Script::new()
+            .q([count_row(0)])
+            .q(Vec::<sys_users::Model>::new())
+            .state();
+        let resp = svc_of(&state)
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.items.is_empty());
+        assert_eq!(sql_log(&state.db).len(), 2);
+
+        // The page failing, or a binding batch failing, answers Internal.
+        let svc = svc_of(&Script::new().q([count_row(1)]).q_err(db_err()).state());
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        let svc = svc_of(
+            &Script::new()
+                .q([count_row(1)])
+                .q([user(7)])
+                .q_err(db_err())
+                .state(),
+        );
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn count_reads_the_aggregate() {
+        let svc = svc_of(&Script::new().q([count_row(7)]).state());
+        let resp = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.count, 7);
+        let err = svc_of(&Script::new().q_err(db_err()).state())
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── get ───────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn get_resolves_by_id_and_assembles_the_view() {
+        let req = |q: Option<GetBy>| {
+            Request::new(GetUserRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let state = Script::new()
+            .q([user(7)])
+            .none()
+            .none()
+            .none()
+            .q([tenant(2, "ACME")])
+            .state();
+        let got = svc_of(&state)
+            .get(req(Some(GetBy::Id(7))))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(7));
+        assert_eq!(got.tenant_name.as_deref(), Some("ACME"));
+        // Only the id discriminator is honoured.
+        let err = svc_of(&state_bare()).get(req(None)).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        let err = svc_of(&state_bare())
+            .get(req(Some(GetBy::Username("user7".into()))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+        // A miss is not found; a failing lookup answers Internal.
+        let err = svc_of(&Script::new().none().state())
+            .get(req(Some(GetBy::Id(9))))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "users not found")
+        );
+        let err = svc_of(&state_bare())
+            .get(req(Some(GetBy::Id(7))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── create ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn create_writes_the_user_the_credential_and_the_bindings() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create(Request::new(CreateUserRequest {
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        // Explicit roles and the merged org/position sets: the singular
+        // ids join the plural sets (deduplicated, positive only).
+        let state = Script::new()
+            .q([user(9)])
+            .q([credential(1, 9)])
+            .q([user_role(1, 9, 11)])
+            .q([user_org_unit(1, 9, 21)])
+            .q([user_org_unit(2, 9, 22)])
+            .q([user_position(1, 9, 31)])
+            .q([user_role(1, 9, 11)])
+            .q([user_org_unit(1, 9, 21), user_org_unit(2, 9, 22)])
+            .q([user_position(1, 9, 31)])
+            .q([role(11, "editor", "编辑")])
+            .q([org_unit(21, "研发部")])
+            .q([position(31, "工程师")])
+            .q([tenant(2, "ACME")])
+            .state();
+        let svc = svc_of(&state);
+        let created = svc
+            .create(Request::new(CreateUserRequest {
+                data: Some(identityv1::User {
+                    tenant_id: Some(2),
+                    username: Some("alice".into()),
+                    role_ids: vec![11],
+                    org_unit_ids: vec![21, 21],
+                    org_unit_id: Some(22),
+                    position_id: Some(31),
+                    ..Default::default()
+                }),
+                password: Some("s3cret".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(created.id, Some(9));
+        assert_eq!(created.username.as_deref(), Some("user9"));
+        assert_eq!(created.role_ids, [11]);
+        assert_eq!(created.org_unit_ids, [21, 22]);
+        assert_eq!(created.position_ids, [31]);
+        // One transaction: the user, the credential, then each binding;
+        // the view assembles after the commit.
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 15);
+        assert_eq!(stmts[0].0, "BEGIN");
+        for i in [1, 2, 3, 4, 5, 6] {
+            assert!(stmts[i].0.starts_with("INSERT INTO"), "{}", stmts[i].0);
+        }
+        assert!(stmts[1].0.contains("\"sys_users\""), "{}", stmts[1].0);
+        assert!(
+            stmts[2].0.contains("\"sys_user_credentials\""),
+            "{}",
+            stmts[2].0
+        );
+        assert!(stmts[3].0.contains("\"sys_user_roles\""), "{}", stmts[3].0);
+        assert!(
+            stmts[4].0.contains("\"sys_user_org_units\""),
+            "{}",
+            stmts[4].0
+        );
+        assert!(
+            stmts[5].0.contains("\"sys_user_org_units\""),
+            "{}",
+            stmts[5].0
+        );
+        assert!(
+            stmts[6].0.contains("\"sys_user_positions\""),
+            "{}",
+            stmts[6].0
+        );
+        assert_eq!(stmts[7].0, "COMMIT");
+        assert!(stmts[8].0.contains("\"sys_user_roles\""), "{}", stmts[8].0);
+        // The credential is a USERNAME / PASSWORD_HASH row carrying a
+        // bcrypt hash — never the plaintext.
+        assert!(
+            has_string(&stmts[2].1, |s| s == "USERNAME"),
+            "{:?}",
+            stmts[2].1
+        );
+        assert!(
+            has_string(&stmts[2].1, |s| s == "PASSWORD_HASH"),
+            "{:?}",
+            stmts[2].1
+        );
+        assert!(
+            has_string(&stmts[2].1, |s| s == "user9"),
+            "{:?}",
+            stmts[2].1
+        );
+        assert!(
+            has_string(&stmts[2].1, |s| s.starts_with("$2")),
+            "{:?}",
+            stmts[2].1
+        );
+        assert!(
+            !has_string(&stmts[2].1, |s| s == "s3cret"),
+            "{:?}",
+            stmts[2].1
+        );
+
+        // Without explicit roles the tenant:user role is looked up; a
+        // miss binds nothing, and the default password is used.
+        let state = Script::new()
+            .q([user(9)])
+            .q([credential(1, 9)])
+            .none()
+            .none()
+            .none()
+            .none()
+            .q([tenant(2, "ACME")])
+            .state();
+        let created = svc_of(&state)
+            .create(Request::new(CreateUserRequest {
+                data: Some(identityv1::User {
+                    tenant_id: Some(2),
+                    username: Some("bob".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(created.role_ids.is_empty());
+        let stmts = statements(&state.db);
+        assert_eq!(
+            stmts.len(),
+            9,
+            "{:#?}",
+            stmts.iter().map(|s| &s.0).collect::<Vec<_>>()
+        );
+        assert!(stmts[3].0.contains("\"sys_roles\""), "{}", stmts[3].0);
+        assert!(
+            has_string(&stmts[3].1, |s| s == "tenant:user"),
+            "{:?}",
+            stmts[3].1
+        );
+        // A hit binds the default role to the new user.
+        let state = Script::new()
+            .q([user(9)])
+            .q([credential(1, 9)])
+            .q([role(5, "tenant:user", "用户")])
+            .q([user_role(1, 9, 5)])
+            .q([user_role(1, 9, 5)])
+            .none()
+            .none()
+            .q([role(5, "tenant:user", "用户")])
+            .q([tenant(2, "ACME")])
+            .state();
+        let created = svc_of(&state)
+            .create(Request::new(CreateUserRequest {
+                data: Some(identityv1::User {
+                    tenant_id: Some(2),
+                    username: Some("carol".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(created.role_ids, [5]);
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 11);
+        assert!(
+            stmts[4].0.starts_with("INSERT INTO \"sys_user_roles\""),
+            "{}",
+            stmts[4].0
+        );
+
+        // A failing statement anywhere in the chain surfaces as Internal.
+        let err = svc_of(&state_bare())
+            .create(Request::new(CreateUserRequest {
+                data: Some(identityv1::User::default()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        let state = Script::new().q([user(9)]).state();
+        let err = svc_of(&state)
+            .create(Request::new(CreateUserRequest {
+                data: Some(identityv1::User::default()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── update ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn update_patches_the_profile_the_password_and_the_bindings() {
+        // A missing row is not found.
+        let err = svc_of(&Script::new().none().state())
+            .update(Request::new(UpdateUserRequest {
+                id: 7,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!((err.code(), err.message()), (tonic::Code::NotFound, "user"));
+
+        // No data, no password: the timestamp-only write.
+        let state = Script::new().q([user(7)]).q([user(7)]).state();
+        svc_of(&state)
+            .update(Request::new(UpdateUserRequest {
+                id: 7,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains(r#""sys_users"."id" = $1"#), "{}", log[0]);
+        assert!(log[1].starts_with("UPDATE \"sys_users\""), "{}", log[1]);
+
+        // The data patches and the password re-hashes the credential row.
+        let state = Script::new()
+            .q([user(7)])
+            .q([user(7)])
+            .q([credential(1, 7)])
+            .q([credential(1, 7)])
+            .state();
+        svc_of(&state)
+            .update(Request::new(UpdateUserRequest {
+                id: 7,
+                data: Some(identityv1::User {
+                    nickname: Some("爱丽丝".into()),
+                    realname: Some("Alice Liddell".into()),
+                    email: Some("alice@example.com".into()),
+                    mobile: Some("13800000000".into()),
+                    avatar: Some("a.png".into()),
+                    status: Some(0),
+                    ..Default::default()
+                }),
+                password: Some("new-pass".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 4);
+        assert!(
+            stmts[1].0.starts_with("UPDATE \"sys_users\""),
+            "{}",
+            stmts[1].0
+        );
+        assert!(stmts[1].0.contains("\"status\" = "), "{}", stmts[1].0);
+        assert!(
+            has_string(&stmts[1].1, |s| s == "DISABLED"),
+            "{:?}",
+            stmts[1].1
+        );
+        assert!(
+            stmts[2].0.contains("\"sys_user_credentials\""),
+            "{}",
+            stmts[2].0
+        );
+        assert!(
+            stmts[3].0.starts_with("UPDATE \"sys_user_credentials\""),
+            "{}",
+            stmts[3].0
+        );
+        assert!(
+            has_string(&stmts[3].1, |s| s.starts_with("$2")),
+            "{:?}",
+            stmts[3].1
+        );
+
+        // An empty password is ignored; a non-NORMAL status stays so.
+        let state = Script::new().q([user(7)]).q([user(7)]).state();
+        svc_of(&state)
+            .update(Request::new(UpdateUserRequest {
+                id: 7,
+                password: Some(String::new()),
+                data: Some(identityv1::User {
+                    status: Some(2),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 2);
+        assert!(
+            has_string(&stmts[1].1, |s| s == "DISABLED"),
+            "{:?}",
+            stmts[1].1
+        );
+
+        // A password without a credential row is not found.
+        let state = Script::new().q([user(7)]).q([user(7)]).none().state();
+        let err = svc_of(&state)
+            .update(Request::new(UpdateUserRequest {
+                id: 7,
+                password: Some("x".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "credential")
+        );
+
+        // The org/position bindings rebuild in one transaction
+        // (deduplicated, positive only).
+        let state = Script::new()
+            .q([user(7)])
+            .q([user(7)])
+            .exec(1)
+            .q([user_org_unit(1, 7, 21)])
+            .q([user_org_unit(2, 7, 22)])
+            .exec(1)
+            .q([user_position(1, 7, 31)])
+            .state();
+        svc_of(&state)
+            .update(Request::new(UpdateUserRequest {
+                id: 7,
+                data: Some(identityv1::User {
+                    org_unit_ids: vec![21, 21, 0],
+                    org_unit_id: Some(22),
+                    position_ids: vec![31],
+                    position_id: Some(0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 9);
+        assert_eq!(log[2], "BEGIN");
+        assert!(
+            log[3].starts_with("DELETE FROM \"sys_user_org_units\""),
+            "{}",
+            log[3]
+        );
+        assert!(
+            log[4].starts_with("INSERT INTO \"sys_user_org_units\""),
+            "{}",
+            log[4]
+        );
+        assert!(
+            log[5].starts_with("INSERT INTO \"sys_user_org_units\""),
+            "{}",
+            log[5]
+        );
+        assert!(
+            log[6].starts_with("DELETE FROM \"sys_user_positions\""),
+            "{}",
+            log[6]
+        );
+        assert!(
+            log[7].starts_with("INSERT INTO \"sys_user_positions\""),
+            "{}",
+            log[7]
+        );
+        assert_eq!(log[8], "COMMIT");
+
+        // Org units alone leave the positions untouched.
+        let state = Script::new()
+            .q([user(7)])
+            .q([user(7)])
+            .exec(1)
+            .q([user_org_unit(1, 7, 21)])
+            .state();
+        svc_of(&state)
+            .update(Request::new(UpdateUserRequest {
+                id: 7,
+                data: Some(identityv1::User {
+                    org_unit_ids: vec![21],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 6);
+        assert!(!log.iter().any(|s| s.contains("\"sys_user_positions\"")));
+
+        // A failing profile write, or a failing rebuild, surfaces as Internal.
+        let err = svc_of(&Script::new().q([user(7)]).state())
+            .update(Request::new(UpdateUserRequest {
+                id: 7,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        let state = Script::new().q([user(7)]).q([user(7)]).state();
+        let err = svc_of(&state)
+            .update(Request::new(UpdateUserRequest {
+                id: 7,
+                data: Some(identityv1::User {
+                    org_unit_ids: vec![21],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── delete ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn delete_guards_the_identity_the_scope_and_the_admin() {
+        let req = |q: Option<DeleteBy>, user_id: &'static str, tenant: &'static str| {
+            let mut request = Request::new(DeleteUserRequest {
+                query_by: q,
+                ..Default::default()
+            });
+            request
+                .metadata_mut()
+                .insert("x-user-id", user_id.parse().unwrap());
+            request
+                .metadata_mut()
+                .insert("x-tenant-id", tenant.parse().unwrap());
+            request
+        };
+        // The operator identity is mandatory.
+        let err = svc_of(&state_bare())
+            .delete(Request::new(DeleteUserRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::Unauthenticated, "user identity required")
+        );
+        // Only the id discriminator deletes.
+        let svc = svc_of(&state_bare());
+        let err = svc.delete(req(None, "7", "0")).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        let err = svc
+            .delete(req(Some(DeleteBy::Username("bob".into())), "7", "0"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+        // A missing target is not found.
+        let err = svc_of(&Script::new().none().state())
+            .delete(req(Some(DeleteBy::Id(9)), "7", "0"))
+            .await
+            .unwrap_err();
+        assert_eq!((err.code(), err.message()), (tonic::Code::NotFound, "user"));
+        // A tenant operator cannot see another tenant's user.
+        let err = svc_of(&Script::new().q([user(9)]).state())
+            .delete(req(Some(DeleteBy::Id(9)), "7", "3"))
+            .await
+            .unwrap_err();
+        assert_eq!((err.code(), err.message()), (tonic::Code::NotFound, "user"));
+        // The scope check leads the admin guard.
+        let platform_admin = sys_users::Model {
+            tenant_id: Some(0),
+            ..user(1)
+        };
+        let err = svc_of(&Script::new().q([platform_admin.clone()]).state())
+            .delete(req(Some(DeleteBy::Id(1)), "7", "3"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "user");
+        // The default admin is protected — by id, and by name on the platform.
+        let err = svc_of(&Script::new().q([platform_admin]).state())
+            .delete(req(Some(DeleteBy::Id(1)), "7", "0"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                tonic::Code::InvalidArgument,
+                "default admin cannot be deleted"
+            )
+        );
+        let named_admin = sys_users::Model {
+            username: Some("admin".into()),
+            tenant_id: Some(0),
+            ..user(5)
+        };
+        let err = svc_of(&Script::new().q([named_admin]).state())
+            .delete(req(Some(DeleteBy::Id(5)), "7", "0"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "default admin cannot be deleted");
+        // Nobody deletes themselves.
+        let err = svc_of(&Script::new().q([user(7)]).state())
+            .delete(req(Some(DeleteBy::Id(7)), "7", "0"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "cannot delete yourself")
+        );
+
+        // The cascade: one transaction, the user then its four relation
+        // tables. A tenant's own "admin" is not the default admin.
+        let tenant_admin = sys_users::Model {
+            username: Some("admin".into()),
+            ..user(5)
+        };
+        let state = Script::new()
+            .q([tenant_admin])
+            .exec(1)
+            .exec(1)
+            .exec(1)
+            .exec(1)
+            .exec(1)
+            .state();
+        svc_of(&state)
+            .delete(req(Some(DeleteBy::Id(5)), "7", "0"))
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 8);
+        assert_eq!(log[0], "BEGIN");
+        assert!(log[1].contains(r#""sys_users"."id" = $1"#), "{}", log[1]);
+        assert!(
+            log[2].starts_with("DELETE FROM \"sys_users\""),
+            "{}",
+            log[2]
+        );
+        assert!(
+            log[3].starts_with("DELETE FROM \"sys_user_credentials\""),
+            "{}",
+            log[3]
+        );
+        assert!(
+            log[4].starts_with("DELETE FROM \"sys_user_roles\""),
+            "{}",
+            log[4]
+        );
+        assert!(
+            log[5].starts_with("DELETE FROM \"sys_user_org_units\""),
+            "{}",
+            log[5]
+        );
+        assert!(
+            log[6].starts_with("DELETE FROM \"sys_user_positions\""),
+            "{}",
+            log[6]
+        );
+        assert_eq!(log[7], "COMMIT");
+        // A failing statement in the cascade surfaces as Internal.
+        let state = Script::new().q([user(9)]).exec(1).exec(1).state();
+        let err = svc_of(&state)
+            .delete(req(Some(DeleteBy::Id(9)), "7", "0"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── user_exists ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn user_exists_resolves_by_id_or_username() {
+        let req = |q: Option<ExistsBy>| Request::new(UserExistsRequest { query_by: q });
+        let svc = svc_of(&Script::new().q([user(7)]).state());
+        assert!(
+            svc.user_exists(req(Some(ExistsBy::Id(7))))
+                .await
+                .unwrap()
+                .into_inner()
+                .exist
+        );
+        let state = Script::new().q([user(7)]).state();
+        assert!(
+            svc_of(&state)
+                .user_exists(req(Some(ExistsBy::Username("user7".into()))))
+                .await
+                .unwrap()
+                .into_inner()
+                .exist
+        );
+        assert!(
+            sql_log(&state.db)[0].contains(r#""sys_users"."username" = $1"#),
+            "{}",
+            sql_log(&state.db)[0]
+        );
+        let state = Script::new().none().state();
+        assert!(
+            !svc_of(&state)
+                .user_exists(req(Some(ExistsBy::Id(9))))
+                .await
+                .unwrap()
+                .into_inner()
+                .exist
+        );
+        let err = svc_of(&state_bare())
+            .user_exists(req(None))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        let err = svc_of(&state_bare())
+            .user_exists(req(Some(ExistsBy::Id(7))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
     }
 }

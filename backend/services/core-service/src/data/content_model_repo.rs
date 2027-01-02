@@ -140,3 +140,262 @@ pub async fn delete_content_models(db: &DatabaseConnection, id: i64) -> StatusRe
         .map_err(db_status)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{db_err, sql_log, state_bare, Script};
+    use sea_orm::Set;
+
+    fn model_row(id: i64) -> content_models::Model {
+        content_models::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            sort_order: Some(1),
+            tenant_id: Some(2),
+            name: Some("文章".into()),
+            code: Some("post".into()),
+            description: None,
+        }
+    }
+
+    fn field_row(id: i64, model_id: i64) -> field_definitions::Model {
+        field_definitions::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            sort_order: Some(0),
+            tenant_id: None,
+            content_model_id: Some(model_id),
+            name: Some("title".into()),
+            r#type: Some("FIELD_TYPE_TEXT".into()),
+            label: None,
+            description: None,
+            placeholder: None,
+            is_required: None,
+            validation_regex: None,
+            options: None,
+            relation_config: None,
+        }
+    }
+
+    fn fdt_row(id: i64, field_id: i64) -> field_definition_translations::Model {
+        field_definition_translations::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            field_definition_id: Some(field_id),
+            language_code: Some("zh-CN".into()),
+            label: Some("标题".into()),
+            description: None,
+            placeholder: None,
+        }
+    }
+
+    fn cmt_row(id: i64, model_id: i64) -> content_model_translations::Model {
+        content_model_translations::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            content_model_id: Some(model_id),
+            language_code: Some("zh-CN".into()),
+            name: Some("文章".into()),
+            description: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn model_by_id_resolves_hit_miss_and_failure() {
+        let got = content_models_by_id(&Script::new().q([model_row(7)]).state().db, 7)
+            .await
+            .unwrap();
+        assert_eq!(got.code.as_deref(), Some("post"));
+        let err = content_models_by_id(&Script::new().none().state().db, 7)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "content models not found")
+        );
+        let err = content_models_by_id(&Script::new().q_err(db_err()).state().db, 7)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn the_model_crud_faces_write_the_content_models_table() {
+        let state = Script::new()
+            .q([model_row(7)])
+            .q([model_row(7)])
+            .exec(1)
+            .state();
+        insert_content_models(
+            &state.db,
+            content_models::ActiveModel {
+                name: Set(Some("文章".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut a: content_models::ActiveModel = model_row(7).into();
+        a.name = Set(Some("新名".into()));
+        update_content_models(&state.db, a).await.unwrap();
+        delete_content_models(&state.db, 7).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 3);
+        assert!(
+            log[0].starts_with("INSERT INTO \"content_models\""),
+            "{}",
+            log[0]
+        );
+        assert!(
+            log[1].starts_with("UPDATE \"content_models\""),
+            "{}",
+            log[1]
+        );
+        assert!(
+            log[2].starts_with("DELETE FROM \"content_models\""),
+            "{}",
+            log[2]
+        );
+        // A failing write surfaces as Internal.
+        let err = insert_content_models(&state_bare().db, Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn field_ids_collect_and_the_cascades_wipe() {
+        let state = Script::new()
+            .q([field_row(1, 7), field_row(2, 7)])
+            .exec(2)
+            .exec(1)
+            .state();
+        assert_eq!(content_model_field_ids(&state.db, 7).await.unwrap(), [1, 2]);
+        delete_field_definition_translations_of(&state.db, &[1, 2])
+            .await
+            .unwrap();
+        delete_field_definitions_of(&state.db, 7).await.unwrap();
+        let log = sql_log(&state.db);
+        assert!(
+            log[1].contains("\"field_definition_translations\""),
+            "{}",
+            log[1]
+        );
+        assert!(
+            log[2].starts_with("DELETE FROM \"field_definitions\""),
+            "{}",
+            log[2]
+        );
+        // The empty id list short-circuits before any statement.
+        let state = Script::new().state();
+        delete_field_definition_translations_of(&state.db, &[])
+            .await
+            .unwrap();
+        assert!(sql_log(&state.db).is_empty());
+        // A failing scan surfaces as Internal.
+        let err = content_model_field_ids(&Script::new().q_err(db_err()).state().db, 7)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn field_inserts_and_lists_work_over_both_tables() {
+        let state = Script::new()
+            .q([field_row(1, 7)])
+            .q([fdt_row(11, 1)])
+            .q([field_row(1, 7), field_row(2, 7)])
+            .q([fdt_row(11, 1), fdt_row(12, 1)])
+            .state();
+        insert_field_definitions(
+            &state.db,
+            field_definitions::ActiveModel {
+                name: Set(Some("title".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        insert_field_definition_translations(
+            &state.db,
+            field_definition_translations::ActiveModel {
+                label: Set(Some("标题".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let rows = field_definitions_of(&state.db, 7).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        let trs = field_definition_translations_of(&state.db, 1).await.unwrap();
+        assert_eq!(trs.len(), 2);
+        // The lists read their own tables.
+        let log = sql_log(&state.db);
+        assert!(log[2].contains("\"field_definitions\""), "{}", log[2]);
+        assert!(
+            log[3].contains("\"field_definition_translations\""),
+            "{}",
+            log[3]
+        );
+        // A failing insert surfaces as Internal.
+        let err = insert_field_definition_translations(&state_bare().db, Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn model_translations_insert_and_wipe() {
+        let state = Script::new().q([cmt_row(21, 7)]).exec(1).state();
+        insert_content_model_translations(
+            &state.db,
+            content_model_translations::ActiveModel {
+                language_code: Set(Some("zh-CN".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        delete_content_model_translations_of(&state.db, 7)
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(
+            log[0].starts_with("INSERT INTO \"content_model_translations\""),
+            "{}",
+            log[0]
+        );
+        assert!(
+            log[1].starts_with("DELETE FROM \"content_model_translations\""),
+            "{}",
+            log[1]
+        );
+        // A failing wipe surfaces as Internal.
+        let err = delete_content_model_translations_of(&Script::new().state().db, 7)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

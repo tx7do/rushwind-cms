@@ -33,3 +33,39 @@ impl translatorv1::translator_service_server::TranslatorService for TranslatorSe
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::state_bare;
+    use proto::proto::translator::service::v1::translator_service_server::TranslatorService as _;
+
+    #[tokio::test]
+    async fn translate_echoes_the_content_back_verbatim() {
+        // No provider yet: the same-language passthrough over a state that
+        // never touches the database.
+        let svc = TranslatorService { state: state_bare() };
+        let got = svc
+            .translate(Request::new(translatorv1::TranslateRequest {
+                source_language: Some("en".into()),
+                target_language: Some("zh".into()),
+                content: Some("hello world".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.translated_content.as_deref(), Some("hello world"));
+        assert_eq!(got.raw_content.as_deref(), Some("hello world"));
+
+        // A missing content echoes the empty string.
+        let svc = TranslatorService { state: state_bare() };
+        let got = svc
+            .translate(Request::new(translatorv1::TranslateRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.translated_content.as_deref(), Some(""));
+        assert_eq!(got.raw_content.as_deref(), Some(""));
+    }
+}

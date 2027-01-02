@@ -39,3 +39,93 @@ pub async fn delete_media_assets(db: &DatabaseConnection, id: i64) -> StatusResu
         .map_err(db_status)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{db_err, sql_log, Script};
+    use sea_orm::Set;
+
+    fn asset_row(id: i64) -> media_assets::Model {
+        media_assets::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(1),
+            filename: Some("cover.png".into()),
+            r#type: Some("ASSET_TYPE_IMAGE".into()),
+            mime_type: Some("image/png".into()),
+            size: Some(2048),
+            storage_path: Some("/tmp/cover.png".into()),
+            url: None,
+            width: Some(640),
+            height: Some(480),
+            duration: None,
+            alt_text: None,
+            title: None,
+            caption: None,
+            processing_status: Some("PROCESSING_STATUS_COMPLETED".into()),
+            processing_error: None,
+            file_hash: None,
+            folder_id: None,
+            file_id: None,
+            reference_count: Some(3),
+            is_private: Some(false),
+        }
+    }
+
+    #[tokio::test]
+    async fn media_assets_by_id_resolves_hit_miss_and_failure() {
+        let got = media_assets_by_id(&Script::new().q([asset_row(4)]).state().db, 4)
+            .await
+            .unwrap();
+        assert_eq!(got.filename.as_deref(), Some("cover.png"));
+        let err = media_assets_by_id(&Script::new().none().state().db, 4)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "media assets not found")
+        );
+        let err = media_assets_by_id(&Script::new().q_err(db_err()).state().db, 4)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn the_crud_faces_write_the_media_assets_table() {
+        let state = Script::new()
+            .q([asset_row(4)])
+            .q([asset_row(4)])
+            .exec(1)
+            .state();
+        insert_media_assets(
+            &state.db,
+            media_assets::ActiveModel {
+                filename: Set(Some("cover.png".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut a: media_assets::ActiveModel = asset_row(4).into();
+        a.title = Set(Some("封面".into()));
+        update_media_assets(&state.db, a).await.unwrap();
+        delete_media_assets(&state.db, 4).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 3);
+        assert!(log[0].starts_with("INSERT INTO \"media_assets\""), "{}", log[0]);
+        assert!(log[1].starts_with("UPDATE \"media_assets\""), "{}", log[1]);
+        assert!(log[2].starts_with("DELETE FROM \"media_assets\""), "{}", log[2]);
+        // A failing write surfaces as Internal.
+        let err = update_media_assets(&Script::new().state().db, Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

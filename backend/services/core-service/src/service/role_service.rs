@@ -881,3 +881,1665 @@ mod tests {
         assert_eq!(p.end_at, ts_to_proto(at));
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use store::entities::sys_role_metadata;
+    use permissionv1::delete_role_request::QueryBy as DeleteBy;
+    use permissionv1::get_role_request::QueryBy as GetBy;
+    use permissionv1::list_permission_ids_request::QueryBy as PermsBy;
+    use permissionv1::list_user_role_i_ds_request::QueryBy as UserRolesBy;
+    use permissionv1::role_service_server::RoleService as _;
+    use permissionv1::{
+        AssignRolesToUserRequest, CreateRoleRequest, DeleteRoleRequest, GetRoleRequest,
+        GetUserRolesRequest, ListPermissionIdsRequest, ListRoleCodesByIdsRequest,
+        ListRoleIdsByCodesRequest, ListUserRoleIDsRequest, UnassignRolesFromUserRequest,
+        UpdateRoleRequest,
+    };
+    use proto::proto::pagination::PagingRequest;
+
+    // ── the fixtures ──────────────────────────────────────────────────
+
+    fn role(id: i64, tenant_id: i64, parent_id: Option<i64>) -> sys_roles::Model {
+        sys_roles::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            remark: None,
+            description: None,
+            sort_order: None,
+            tenant_id: Some(tenant_id),
+            status: "ON".into(),
+            name: Some(format!("角色{id}")),
+            code: Some(format!("role-{id}")),
+            is_protected: false,
+            r#type: "SYSTEM".into(),
+            parent_id,
+        }
+    }
+
+    fn user(id: i64, tenant_id: i64) -> sys_users::Model {
+        sys_users::Model {
+            id,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            remark: None,
+            tenant_id: Some(tenant_id),
+            username: Some("alice".into()),
+            nickname: None,
+            realname: None,
+            email: None,
+            mobile: None,
+            telephone: None,
+            avatar: None,
+            address: None,
+            region: None,
+            description: None,
+            gender: None,
+            last_login_at: None,
+            last_login_ip: None,
+            locked_until: None,
+            status: Some("NORMAL".into()),
+        }
+    }
+
+    fn tenant(id: i64) -> sys_tenants::Model {
+        sys_tenants::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            remark: None,
+            name: Some("ACME".into()),
+            code: Some("acme".into()),
+            logo_url: None,
+            domain: None,
+            industry: None,
+            admin_user_id: None,
+            status: Some("ON".into()),
+            r#type: None,
+            audit_status: None,
+            subscription_at: None,
+            unsubscribe_at: None,
+            subscription_plan: None,
+            expired_at: None,
+        }
+    }
+
+    fn metadata(
+        role_id: i64,
+        is_template: Option<bool>,
+        sync_policy: Option<&str>,
+        template_for: Option<&str>,
+    ) -> sys_role_metadata::Model {
+        sys_role_metadata::Model {
+            id: 1,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(3),
+            role_id: Some(role_id),
+            is_template,
+            template_for: template_for.map(str::to_string),
+            template_version: None,
+            last_synced_version: None,
+            last_synced_at: None,
+            sync_policy: sync_policy.map(str::to_string),
+            scope: Some("TENANT".into()),
+            custom_overrides: serde_json::json!({}),
+        }
+    }
+
+    fn permission(role_id: i64, permission_id: i64) -> sys_role_permissions::Model {
+        sys_role_permissions::Model {
+            id: 1,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(3),
+            status: "ON".into(),
+            role_id,
+            permission_id,
+            effect: None,
+            priority: None,
+        }
+    }
+
+    fn binding(id: i64, user_id: i64, role_id: i64) -> sys_user_roles::Model {
+        sys_user_roles::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(3),
+            user_id,
+            role_id,
+            start_at: None,
+            end_at: None,
+            assigned_at: None,
+            assigned_by: None,
+            is_primary: true,
+            status: "ACTIVE".into(),
+        }
+    }
+
+    fn svc_of(state: &Arc<AppState>) -> RoleService {
+        RoleService {
+            state: Arc::clone(state),
+        }
+    }
+
+    fn with_headers<T>(
+        mut request: Request<T>,
+        headers: &[(&'static str, &'static str)],
+    ) -> Request<T> {
+        for (name, value) in headers {
+            request.metadata_mut().insert(*name, value.parse().unwrap());
+        }
+        request
+    }
+
+    fn mask(paths: &[&str]) -> Option<pbjson_types::FieldMask> {
+        Some(pbjson_types::FieldMask {
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+        })
+    }
+
+    /// The statements executed so far as (sql, bound values), in order —
+    /// drains the log.
+    fn statements(db: &sea_orm::DatabaseConnection) -> Vec<(String, Vec<sea_orm::Value>)> {
+        db.clone()
+            .into_transaction_log()
+            .iter()
+            .flat_map(|t| t.statements())
+            .map(|s| {
+                (
+                    s.sql.to_string(),
+                    s.values.clone().map(|v| v.0).unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    // ── list / count / get ────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn list_backfills_the_parent_and_tenant_names() {
+        // A child role under a named tenant, and a root platform role.
+        let state = Script::new()
+            .q([count_row(2)])
+            .q([role(11, 3, Some(10)), role(20, 0, None)])
+            .q([role(10, 3, None)])
+            .q([tenant(3)])
+            .state();
+        let resp = svc_of(&state)
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 2);
+        assert_eq!(resp.items[0].parent_id, Some(10));
+        assert_eq!(resp.items[0].parent_name.as_deref(), Some("角色10"));
+        assert_eq!(resp.items[0].tenant_name.as_deref(), Some("ACME"));
+        assert_eq!(resp.items[1].parent_name, None);
+        assert_eq!(resp.items[1].tenant_name, None, "tenant 0 is the platform");
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 4);
+        assert!(log[2].contains("\"sys_roles\""), "{}", log[2]);
+        assert!(log[3].contains("\"sys_tenants\""), "{}", log[3]);
+
+        // Root platform roles: only the count and the page.
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([role(20, 0, None)])
+            .state();
+        let resp = svc_of(&state)
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.items[0].parent_id, None);
+        assert_eq!(sql_log(&state.db).len(), 2);
+
+        // Both lookups are best-effort.
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([role(11, 3, Some(10))])
+            .state();
+        let resp = svc_of(&state)
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.items[0].parent_name, None);
+        assert_eq!(resp.items[0].tenant_name, None);
+
+        let err = svc_of(&Script::new().q([count_row(1)]).q_err(db_err()).state())
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn count_reads_the_aggregate() {
+        let svc = svc_of(&Script::new().q([count_row(5)]).state());
+        let resp = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.count, 5);
+        let err = svc_of(&Script::new().q_err(db_err()).state())
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_loads_the_role_with_its_parent_and_tenant_names() {
+        let req = |q: Option<GetBy>| {
+            Request::new(GetRoleRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let state = Script::new()
+            .q([role(11, 3, Some(10))])
+            .q([role(10, 3, None)])
+            .q([tenant(3)])
+            .state();
+        let got = svc_of(&state)
+            .get(req(Some(GetBy::Id(11))))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(11));
+        assert_eq!(got.code.as_deref(), Some("role-11"));
+        assert_eq!(got.parent_name.as_deref(), Some("角色10"));
+        assert_eq!(got.tenant_name.as_deref(), Some("ACME"));
+        assert_eq!(sql_log(&state.db).len(), 3);
+
+        // A root role skips the parent lookup; a platform role skips the
+        // tenant lookup.
+        let state = Script::new().q([role(11, 0, None)]).state();
+        let got = svc_of(&state)
+            .get(req(Some(GetBy::Id(11))))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((got.parent_name, got.tenant_name), (None, None));
+        assert_eq!(sql_log(&state.db).len(), 1);
+        // The name lookups are best-effort.
+        let state = Script::new().q([role(11, 3, Some(10))]).state();
+        let got = svc_of(&state)
+            .get(req(Some(GetBy::Id(11))))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((got.parent_name, got.tenant_name), (None, None));
+
+        // Only the id discriminator is honoured.
+        let err = svc_of(&state_bare()).get(req(None)).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        let err = svc_of(&state_bare())
+            .get(req(Some(GetBy::Code("role-11".into()))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+        // A miss is not found; a failing lookup answers Internal.
+        let err = svc_of(&Script::new().none().state())
+            .get(req(Some(GetBy::Id(11))))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "roles not found")
+        );
+        let err = svc_of(&state_bare())
+            .get(req(Some(GetBy::Id(11))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── create ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn create_validates_the_code_the_parent_and_the_permissions() {
+        let data = |code: &str, tenant_id: i64, parent_id: Option<i64>, perms: Vec<i64>| {
+            permissionv1::Role {
+                code: Some(code.into()),
+                name: Some("编辑".into()),
+                tenant_id: Some(tenant_id),
+                parent_id,
+                permissions: perms,
+                ..Default::default()
+            }
+        };
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create(Request::new(CreateRoleRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+        // The reserved identity codes are refused before any lookup.
+        for code in [
+            "platform:admin",
+            "platform:anything",
+            "template:tenant:manager",
+            "tenant:manager",
+        ] {
+            let err = svc
+                .create(Request::new(CreateRoleRequest {
+                    data: Some(data(code, 3, None, vec![])),
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (err.code(), err.message()),
+                (tonic::Code::InvalidArgument, "role code is reserved"),
+                "{code}"
+            );
+        }
+        // A missing parent — or a failing parent lookup — is forbidden.
+        let err = svc
+            .create(Request::new(CreateRoleRequest {
+                data: Some(data("editor", 3, Some(10), vec![])),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::PermissionDenied, "parent role not found")
+        );
+        let err = svc_of(&Script::new().q_err(db_err()).state())
+            .create(Request::new(CreateRoleRequest {
+                data: Some(data("editor", 3, Some(10), vec![])),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "parent role not found");
+        // A parent in another tenant is refused.
+        let state = Script::new().q([role(10, 2, None)]).state();
+        let err = svc_of(&state)
+            .create(Request::new(CreateRoleRequest {
+                data: Some(data("editor", 3, Some(10), vec![])),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                tonic::Code::PermissionDenied,
+                "parent role must belong to the same tenant"
+            )
+        );
+        // A tenant operator's scope wins over the payload's tenant.
+        let state = Script::new()
+            .q([role(10, 3, None)])
+            .q([role(50, 9, Some(10))])
+            .state();
+        let request = with_headers(
+            Request::new(CreateRoleRequest {
+                data: Some(data("editor", 9, Some(10), vec![])),
+            }),
+            &[("x-tenant-id", "3")],
+        );
+        svc_of(&state).create(request).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(
+            log.len(),
+            4,
+            "the parent check, then BEGIN / insert / COMMIT"
+        );
+        assert_eq!(log[1], "BEGIN");
+        assert!(
+            log[2].starts_with("INSERT INTO \"sys_roles\""),
+            "{}",
+            log[2]
+        );
+
+        // Permissions beyond the parent's granted set are refused, counted.
+        let state = Script::new()
+            .q([role(10, 3, None)])
+            .q([permission(10, 100)])
+            .state();
+        let err = svc_of(&state)
+            .create(Request::new(CreateRoleRequest {
+                data: Some(data("editor", 3, Some(10), vec![100, 101, 102])),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                tonic::Code::PermissionDenied,
+                "2 permission(s) exceed the parent role's granted permission set"
+            )
+        );
+        assert!(
+            sql_log(&state.db)[1].contains("\"sys_role_permissions\""),
+            "the cap check reads the parent's bindings"
+        );
+
+        // The happy path: both checks, then the role and its permissions
+        // in one transaction.
+        let state = Script::new()
+            .q([role(10, 3, None)])
+            .q([permission(10, 100), permission(10, 101)])
+            .q([role(50, 3, Some(10))])
+            .q([permission(50, 100)])
+            .q([permission(50, 101)])
+            .state();
+        svc_of(&state)
+            .create(Request::new(CreateRoleRequest {
+                data: Some(data("editor", 3, Some(10), vec![100, 101])),
+            }))
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 7);
+        assert!(log[0].contains("\"sys_roles\""), "{}", log[0]);
+        assert!(log[1].contains("\"sys_role_permissions\""), "{}", log[1]);
+        assert_eq!(log[2], "BEGIN");
+        assert!(
+            log[3].starts_with("INSERT INTO \"sys_roles\""),
+            "{}",
+            log[3]
+        );
+        assert!(
+            log[4].starts_with("INSERT INTO \"sys_role_permissions\""),
+            "{}",
+            log[4]
+        );
+        assert!(
+            log[5].starts_with("INSERT INTO \"sys_role_permissions\""),
+            "{}",
+            log[5]
+        );
+        assert_eq!(log[6], "COMMIT");
+
+        // A root role skips both checks; a zero parent is stored as none.
+        let state = Script::new()
+            .q([role(50, 0, None)])
+            .q([permission(50, 1)])
+            .state();
+        svc_of(&state)
+            .create(Request::new(CreateRoleRequest {
+                data: Some(data("editor", 0, Some(0), vec![1])),
+            }))
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 4);
+        assert_eq!(log[0], "BEGIN");
+
+        // A failing insert surfaces as Internal.
+        let err = svc_of(&Script::new().state())
+            .create(Request::new(CreateRoleRequest {
+                data: Some(data("editor", 0, None, vec![])),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── update ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn update_follows_the_mask_the_parent_rules_and_the_permission_cap() {
+        let root = || role(11, 3, None);
+        let update = |id: i64, data: Option<permissionv1::Role>, paths: Option<&[&str]>| {
+            Request::new(UpdateRoleRequest {
+                id,
+                data,
+                update_mask: paths.and_then(mask),
+                ..Default::default()
+            })
+        };
+
+        // A missing row is not found; a reserved code is refused.
+        let err = svc_of(&Script::new().none().state())
+            .update(update(11, None, None))
+            .await
+            .unwrap_err();
+        assert_eq!((err.code(), err.message()), (tonic::Code::NotFound, "role"));
+        let err = svc_of(&Script::new().q([root()]).state())
+            .update(update(
+                11,
+                Some(permissionv1::Role {
+                    code: Some("platform:admin".into()),
+                    ..Default::default()
+                }),
+                None,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "role code is reserved")
+        );
+
+        // A full update without data replaces the permission set with the
+        // empty one (clear, nothing to insert) and writes the timestamp.
+        let state = Script::new().q([root()]).exec(1).q([root()]).state();
+        svc_of(&state).update(update(11, None, None)).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 5);
+        assert_eq!(log[1], "BEGIN");
+        assert!(
+            log[2].starts_with("DELETE FROM \"sys_role_permissions\""),
+            "{}",
+            log[2]
+        );
+        assert!(log[3].starts_with("UPDATE \"sys_roles\""), "{}", log[3]);
+        assert_eq!(log[4], "COMMIT");
+
+        // A mask that names only the description keeps the permissions
+        // (read for the cap check, never rewritten) and skips the name.
+        let state = Script::new()
+            .q([root()])
+            .q([permission(11, 100)])
+            .q([root()])
+            .state();
+        svc_of(&state)
+            .update(update(
+                11,
+                Some(permissionv1::Role {
+                    name: Some("改名".into()),
+                    description: Some("d".into()),
+                    ..Default::default()
+                }),
+                Some(&["description"]),
+            ))
+            .await
+            .unwrap();
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 5);
+        assert!(
+            stmts[1].0.contains("\"sys_role_permissions\""),
+            "{}",
+            stmts[1].0
+        );
+        assert_eq!(stmts[2].0, "BEGIN");
+        assert!(stmts[3].0.contains("\"description\" = "), "{}", stmts[3].0);
+        assert!(!stmts[3].0.contains("\"name\" = "), "{}", stmts[3].0);
+
+        // The camel spellings of the mask paths select the same columns.
+        let state = Script::new()
+            .q([root()])
+            .q([permission(11, 100)])
+            .q([root()])
+            .state();
+        svc_of(&state)
+            .update(update(
+                11,
+                Some(permissionv1::Role {
+                    name: Some("改名".into()),
+                    sort_order: Some(4),
+                    ..Default::default()
+                }),
+                Some(&["name", "sortOrder"]),
+            ))
+            .await
+            .unwrap();
+        let stmts = statements(&state.db);
+        assert!(
+            stmts[3].0.contains("\"name\" = ") && stmts[3].0.contains("\"sort_order\" = "),
+            "{}",
+            stmts[3].0
+        );
+
+        // Declaring parent_id without a payload value clears the parent —
+        // and a root target needs no cycle or cap check.
+        let state = Script::new()
+            .q([role(11, 3, Some(12))])
+            .q([permission(11, 100)])
+            .q([root()])
+            .state();
+        svc_of(&state)
+            .update(update(
+                11,
+                Some(permissionv1::Role::default()),
+                Some(&["parentId"]),
+            ))
+            .await
+            .unwrap();
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 5);
+        assert!(stmts[3].0.contains("\"parent_id\" = "), "{}", stmts[3].0);
+
+        // A full update that names a parent runs the cycle check and the
+        // cap check before the write.
+        let parent = || role(12, 3, None);
+        let state = Script::new()
+            .q([root()])
+            .q([parent()])
+            .q([parent()])
+            .exec(1)
+            .q([role(11, 3, Some(12))])
+            .state();
+        svc_of(&state)
+            .update(update(
+                11,
+                Some(permissionv1::Role {
+                    parent_id: Some(12),
+                    ..Default::default()
+                }),
+                None,
+            ))
+            .await
+            .unwrap();
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 7);
+        assert!(
+            stmts[1].0.contains("\"sys_roles\"") && stmts[2].0.contains("\"sys_roles\""),
+            "the cycle walk, then the parent check"
+        );
+        assert!(
+            stmts[5].0.starts_with("UPDATE \"sys_roles\""),
+            "{}",
+            stmts[5].0
+        );
+
+        // Cycles: the own id directly, or anywhere up the chain.
+        let state = Script::new().q([root()]).state();
+        let err = svc_of(&state)
+            .update(update(
+                11,
+                Some(permissionv1::Role {
+                    parent_id: Some(11),
+                    ..Default::default()
+                }),
+                None,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                tonic::Code::PermissionDenied,
+                "circular role hierarchy detected"
+            )
+        );
+        let state = Script::new()
+            .q([root()])
+            .q([role(13, 3, Some(12))])
+            .q([role(12, 3, Some(11))])
+            .state();
+        let err = svc_of(&state)
+            .update(update(
+                11,
+                Some(permissionv1::Role {
+                    parent_id: Some(13),
+                    ..Default::default()
+                }),
+                None,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "circular role hierarchy detected");
+        assert_eq!(sql_log(&state.db).len(), 3, "the walk stops at the hit");
+
+        // A broken chain is not an error here — the parent check decides.
+        let state = Script::new()
+            .q([root()])
+            .q([role(12, 3, Some(99))])
+            .q_err(db_err())
+            .q([role(12, 3, Some(99))])
+            .exec(1)
+            .q([role(11, 3, Some(12))])
+            .state();
+        svc_of(&state)
+            .update(update(
+                11,
+                Some(permissionv1::Role {
+                    parent_id: Some(12),
+                    ..Default::default()
+                }),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 8);
+
+        // The cap check counts the permissions beyond the parent's set.
+        let state = Script::new()
+            .q([root()])
+            .q([parent()])
+            .q([parent()])
+            .q([permission(12, 100)])
+            .state();
+        let err = svc_of(&state)
+            .update(update(
+                11,
+                Some(permissionv1::Role {
+                    parent_id: Some(12),
+                    permissions: vec![100, 101, 102],
+                    ..Default::default()
+                }),
+                Some(&["permissions", "parentId"]),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                tonic::Code::PermissionDenied,
+                "2 permission(s) exceed the parent role's granted permission set"
+            )
+        );
+        // A parent in another tenant, or gone altogether, is refused.
+        let foreign = || role(12, 9, None);
+        let state = Script::new()
+            .q([root()])
+            .q([foreign()])
+            .q([foreign()])
+            .state();
+        let err = svc_of(&state)
+            .update(update(
+                11,
+                Some(permissionv1::Role {
+                    parent_id: Some(12),
+                    ..Default::default()
+                }),
+                None,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "parent role must belong to the same tenant");
+        let state = Script::new().q([root()]).none().state();
+        let err = svc_of(&state)
+            .update(update(
+                11,
+                Some(permissionv1::Role {
+                    parent_id: Some(12),
+                    ..Default::default()
+                }),
+                None,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "parent role not found");
+
+        // A failing write, or a failing permission read, surfaces as Internal.
+        let state = Script::new().q([root()]).exec(1).state();
+        let err = svc_of(&state)
+            .update(update(11, None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        let state = Script::new().q([root()]).state();
+        let err = svc_of(&state)
+            .update(update(
+                11,
+                Some(permissionv1::Role {
+                    name: Some("x".into()),
+                    ..Default::default()
+                }),
+                Some(&["name"]),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── delete ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn delete_scopes_the_tenant_and_protects_the_role() {
+        let req = |q: Option<DeleteBy>, tenant: &'static str| {
+            with_headers(
+                Request::new(DeleteRoleRequest { query_by: q }),
+                &[("x-tenant-id", tenant)],
+            )
+        };
+        let svc = svc_of(&state_bare());
+        let err = svc.delete(req(None, "0")).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        for q in [DeleteBy::Code("role-11".into()), DeleteBy::TenantId(3)] {
+            let err = svc.delete(req(Some(q), "0")).await.unwrap_err();
+            assert_eq!(err.message(), "query_by required");
+        }
+        // A missing role is not found.
+        let err = svc_of(&Script::new().none().state())
+            .delete(req(Some(DeleteBy::Id(11)), "0"))
+            .await
+            .unwrap_err();
+        assert_eq!((err.code(), err.message()), (tonic::Code::NotFound, "role"));
+        // A tenant operator cannot see another tenant's role.
+        let err = svc_of(&Script::new().q([role(11, 2, None)]).state())
+            .delete(req(Some(DeleteBy::Id(11)), "3"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "role");
+        // A protected role survives.
+        let protected = sys_roles::Model {
+            is_protected: true,
+            ..role(11, 3, None)
+        };
+        let err = svc_of(&Script::new().q([protected]).state())
+            .delete(req(Some(DeleteBy::Id(11)), "3"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                tonic::Code::PermissionDenied,
+                "protected role cannot be deleted"
+            )
+        );
+
+        // The cascade: children detach, then the role and both binding
+        // tables go — the permission cleanup scoped to the tenant.
+        let state = Script::new()
+            .q([role(11, 3, None)])
+            .exec(1)
+            .exec(1)
+            .exec(1)
+            .exec(1)
+            .state();
+        svc_of(&state)
+            .delete(req(Some(DeleteBy::Id(11)), "3"))
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 7);
+        assert_eq!(log[0], "BEGIN");
+        assert!(log[2].starts_with("UPDATE \"sys_roles\""), "{}", log[2]);
+        assert!(log[2].contains("\"parent_id\" = "), "{}", log[2]);
+        assert!(
+            log[3].starts_with("DELETE FROM \"sys_roles\""),
+            "{}",
+            log[3]
+        );
+        assert!(
+            log[4].starts_with("DELETE FROM \"sys_role_permissions\""),
+            "{}",
+            log[4]
+        );
+        assert!(log[4].contains("\"tenant_id\" = "), "{}", log[4]);
+        assert!(
+            log[5].starts_with("DELETE FROM \"sys_user_roles\""),
+            "{}",
+            log[5]
+        );
+        assert_eq!(log[6], "COMMIT");
+        // Platform callers clean the permissions unscoped.
+        let state = Script::new()
+            .q([role(11, 0, None)])
+            .exec(1)
+            .exec(1)
+            .exec(1)
+            .exec(1)
+            .state();
+        svc_of(&state)
+            .delete(req(Some(DeleteBy::Id(11)), "0"))
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert!(!log[4].contains("\"tenant_id\" = "), "{}", log[4]);
+        // A failing statement surfaces as Internal.
+        let state = Script::new().q([role(11, 3, None)]).state();
+        let err = svc_of(&state)
+            .delete(req(Some(DeleteBy::Id(11)), "3"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── the code / id lookups ─────────────────────────────────────────
+
+    #[tokio::test]
+    async fn code_and_id_lookups_short_circuit_on_empty_input() {
+        let state = Script::new().state();
+        let resp = svc_of(&state)
+            .list_role_codes_by_ids(Request::new(ListRoleCodesByIdsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.role_codes.is_empty());
+        assert!(sql_log(&state.db).is_empty());
+        // Codeless rows contribute nothing.
+        let state = Script::new()
+            .q([
+                role(11, 3, None),
+                sys_roles::Model {
+                    code: None,
+                    ..role(12, 3, None)
+                },
+            ])
+            .state();
+        let resp = svc_of(&state)
+            .list_role_codes_by_ids(Request::new(ListRoleCodesByIdsRequest {
+                role_ids: vec![11, 12],
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.role_codes, ["role-11"]);
+        let err = svc_of(&state_bare())
+            .list_role_codes_by_ids(Request::new(ListRoleCodesByIdsRequest {
+                role_ids: vec![11],
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        // The ids-by-codes face requires a named tenant.
+        let codes = |codes: Vec<&str>| ListRoleIdsByCodesRequest {
+            role_codes: codes.into_iter().map(str::to_string).collect(),
+        };
+        let err = svc_of(&state_bare())
+            .list_role_ids_by_codes(Request::new(codes(vec!["role-11"])))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                tonic::Code::InvalidArgument,
+                "tenant scope required to query role ids by codes"
+            )
+        );
+        let request = with_headers(Request::new(codes(vec![])), &[("x-tenant-id", "3")]);
+        let resp = svc_of(&Script::new().state())
+            .list_role_ids_by_codes(request)
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.role_ids.is_empty());
+        let state = Script::new().q([role(11, 3, None)]).state();
+        let request = with_headers(
+            Request::new(codes(vec!["role-11"])),
+            &[("x-tenant-id", "3")],
+        );
+        let resp = svc_of(&state)
+            .list_role_ids_by_codes(request)
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.role_ids, [11]);
+        assert!(sql_log(&state.db)[0].contains("\"tenant_id\" = "));
+        let request = with_headers(
+            Request::new(codes(vec!["role-11"])),
+            &[("x-tenant-id", "3")],
+        );
+        let err = svc_of(&state_bare())
+            .list_role_ids_by_codes(request)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn list_permission_ids_resolves_roles_codes_and_users() {
+        let by = |q: Option<PermsBy>| ListPermissionIdsRequest {
+            query_by: q,
+            ..Default::default()
+        };
+        // By role id.
+        let state = Script::new()
+            .q([permission(11, 100), permission(11, 101)])
+            .state();
+        let resp = svc_of(&state)
+            .list_permission_ids(Request::new(by(Some(PermsBy::RoleId(11)))))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.permission_ids, [100, 101]);
+        // By role code: a named tenant is required.
+        let err = svc_of(&state_bare())
+            .list_permission_ids(Request::new(by(Some(PermsBy::RoleCode("role-11".into())))))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.message(),
+            "tenant scope required to query role ids by codes"
+        );
+        let state = Script::new()
+            .q([role(11, 3, None)])
+            .q([permission(11, 100)])
+            .state();
+        let request = with_headers(
+            Request::new(by(Some(PermsBy::RoleCode("role-11".into())))),
+            &[("x-tenant-id", "3")],
+        );
+        let resp = svc_of(&state)
+            .list_permission_ids(request)
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.permission_ids, [100]);
+        // By user: the target must exist and sit in the caller's tenant.
+        let err = svc_of(&Script::new().none().state())
+            .list_permission_ids(Request::new(by(Some(PermsBy::UserId(7)))))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "target user not found")
+        );
+        let request = with_headers(
+            Request::new(by(Some(PermsBy::UserId(7)))),
+            &[("x-tenant-id", "3")],
+        );
+        let err = svc_of(&Script::new().q([user(7, 2)]).state())
+            .list_permission_ids(request)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                tonic::Code::PermissionDenied,
+                "cannot access a user in another tenant"
+            )
+        );
+        // Expired bindings are kept on this path.
+        let state = Script::new()
+            .q([user(7, 3)])
+            .q([binding(1, 7, 11)])
+            .q([permission(11, 100)])
+            .state();
+        let request = with_headers(
+            Request::new(by(Some(PermsBy::UserId(7)))),
+            &[("x-tenant-id", "3")],
+        );
+        let resp = svc_of(&state)
+            .list_permission_ids(request)
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.permission_ids, [100]);
+        assert!(
+            !sql_log(&state.db)[1]
+                .split("WHERE")
+                .nth(1)
+                .unwrap_or("")
+                .contains("\"end_at\""),
+            "expired ride through"
+        );
+        // By neither: the role-id and role-code lists both feed the answer.
+        let state = Script::new().state();
+        let resp = svc_of(&state)
+            .list_permission_ids(Request::new(by(None)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.permission_ids.is_empty());
+        assert!(sql_log(&state.db).is_empty());
+        let state = Script::new().q([permission(11, 100)]).state();
+        let resp = svc_of(&state)
+            .list_permission_ids(Request::new(ListPermissionIdsRequest {
+                role_ids: vec![11],
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.permission_ids, [100]);
+        let err = svc_of(&state_bare())
+            .list_permission_ids(Request::new(ListPermissionIdsRequest {
+                role_codes: vec!["role-11".into()],
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.message(),
+            "tenant scope required to query role ids by codes"
+        );
+        let state = Script::new()
+            .q([permission(11, 100)])
+            .q([role(11, 3, None)])
+            .q([permission(11, 101)])
+            .state();
+        let request = with_headers(
+            Request::new(ListPermissionIdsRequest {
+                role_ids: vec![11],
+                role_codes: vec!["role-11".into()],
+                ..Default::default()
+            }),
+            &[("x-tenant-id", "3")],
+        );
+        let resp = svc_of(&state)
+            .list_permission_ids(request)
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.permission_ids, [100, 101]);
+        // A failing query surfaces as Internal.
+        let err = svc_of(&state_bare())
+            .list_permission_ids(Request::new(by(Some(PermsBy::RoleId(11)))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── the user-role faces ───────────────────────────────────────────
+
+    #[tokio::test]
+    async fn list_user_role_ids_validates_the_target_user() {
+        let req = |q: Option<UserRolesBy>| Request::new(ListUserRoleIDsRequest { query_by: q });
+        // A non-id discriminator degrades to user 0 — which does not exist.
+        let err = svc_of(&Script::new().none().state())
+            .list_user_role_i_ds(req(None))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "target user not found")
+        );
+        let err = svc_of(&Script::new().none().state())
+            .list_user_role_i_ds(req(Some(UserRolesBy::Username("alice".into()))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "target user not found");
+        // A tenant operator cannot enumerate another tenant's user.
+        let request = with_headers(
+            Request::new(ListUserRoleIDsRequest {
+                query_by: Some(UserRolesBy::UserId(7)),
+            }),
+            &[("x-tenant-id", "3")],
+        );
+        let err = svc_of(&Script::new().q([user(7, 2)]).state())
+            .list_user_role_i_ds(request)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        // Expired bindings ride through.
+        let state = Script::new()
+            .q([user(7, 3)])
+            .q([binding(1, 7, 11), binding(2, 7, 12)])
+            .state();
+        let resp = svc_of(&state)
+            .list_user_role_i_ds(req(Some(UserRolesBy::UserId(7))))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.role_ids, [11, 12]);
+        assert!(!sql_log(&state.db)[1]
+            .split("WHERE")
+            .nth(1)
+            .unwrap_or("")
+            .contains("\"end_at\""));
+        // A failing binding query surfaces as Internal.
+        let state = Script::new().q([user(7, 3)]).state();
+        let err = svc_of(&state)
+            .list_user_role_i_ds(req(Some(UserRolesBy::UserId(7))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_user_roles_lists_the_bindings_with_the_expiry_switch() {
+        let req = |user_id: i64, include_expired: bool| {
+            with_headers(
+                Request::new(GetUserRolesRequest {
+                    user_id,
+                    include_expired,
+                    ..Default::default()
+                }),
+                &[("x-tenant-id", "3")],
+            )
+        };
+        let err = svc_of(&state_bare())
+            .get_user_roles(req(0, false))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "invalid parameter")
+        );
+        let err = svc_of(&Script::new().none().state())
+            .get_user_roles(req(7, false))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "target user not found");
+        // Without the switch only live bindings answer.
+        let state = Script::new()
+            .q([user(7, 3)])
+            .q([binding(1, 7, 11), binding(2, 7, 12)])
+            .state();
+        let resp = svc_of(&state)
+            .get_user_roles(req(7, false))
+            .await
+            .unwrap()
+            .into_inner();
+        let ids: Vec<_> = resp.bindings.iter().map(|b| b.role_id).collect();
+        assert_eq!(ids, [Some(11), Some(12)]);
+        // ACTIVE reads as its proto ordinal.
+        assert_eq!(resp.bindings[0].status, Some(2));
+        assert_eq!(resp.bindings[0].user_id, Some(7));
+        assert!(
+            sql_log(&state.db)[1].contains("\"end_at\" IS NULL"),
+            "the live window rides the predicate"
+        );
+        let state = Script::new().q([user(7, 3)]).q([binding(1, 7, 11)]).state();
+        svc_of(&state).get_user_roles(req(7, true)).await.unwrap();
+        assert!(!sql_log(&state.db)[1]
+            .split("WHERE")
+            .nth(1)
+            .unwrap_or("")
+            .contains("\"end_at\""));
+        // A failing binding query surfaces as Internal.
+        let state = Script::new().q([user(7, 3)]).state();
+        let err = svc_of(&state)
+            .get_user_roles(req(7, false))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn assign_roles_checks_the_identity_the_target_and_each_role() {
+        let req = |user_id: i64, role_ids: Vec<i64>| {
+            with_headers(
+                Request::new(AssignRolesToUserRequest {
+                    user_id,
+                    role_ids,
+                    ..Default::default()
+                }),
+                &[("x-user-id", "42"), ("x-tenant-id", "3")],
+            )
+        };
+        // The operator identity is mandatory; the payload must be complete.
+        let err = svc_of(&state_bare())
+            .assign_roles_to_user(Request::new(AssignRolesToUserRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::Unauthenticated, "user identity required")
+        );
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .assign_roles_to_user(req(0, vec![11]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "invalid parameter"),
+        );
+        let err = svc.assign_roles_to_user(req(7, vec![])).await.unwrap_err();
+        assert_eq!(err.message(), "invalid parameter");
+        // The target user must exist and sit in the caller's tenant.
+        let err = svc_of(&Script::new().none().state())
+            .assign_roles_to_user(req(7, vec![11]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "target user not found");
+        let err = svc_of(&Script::new().q([user(7, 2)]).state())
+            .assign_roles_to_user(req(7, vec![11]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                tonic::Code::PermissionDenied,
+                "cannot access a user in another tenant"
+            )
+        );
+        // CanAssignRole: a missing or cross-tenant role reads as not found.
+        let user_ = || Script::new().q([user(7, 3)]);
+        let err = svc_of(&user_().none().state())
+            .assign_roles_to_user(req(7, vec![11]))
+            .await
+            .unwrap_err();
+        assert_eq!((err.code(), err.message()), (tonic::Code::NotFound, "role"));
+        let err = svc_of(&user_().q([role(11, 2, None)]).state())
+            .assign_roles_to_user(req(7, vec![11]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "role");
+        // A disabled role is refused; the metadata row is mandatory.
+        let disabled = sys_roles::Model {
+            status: "OFF".into(),
+            ..role(11, 3, None)
+        };
+        let err = svc_of(&user_().q([disabled]).state())
+            .assign_roles_to_user(req(7, vec![11]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::PermissionDenied, "role is not enabled")
+        );
+        let err = svc_of(&user_().q([role(11, 3, None)]).none().state())
+            .assign_roles_to_user(req(7, vec![11]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "role metadata")
+        );
+        // Templates, blocked-sync roles and the platform-admin template
+        // are refused in turn.
+        let role_ = || user_().q([role(11, 3, None)]);
+        let err = svc_of(
+            &role_()
+                .q([metadata(11, Some(true), Some("AUTO"), Some("tenant:manager"))])
+                .state(),
+        )
+        .assign_roles_to_user(req(7, vec![11]))
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                tonic::Code::PermissionDenied,
+                "role template cannot be assigned"
+            )
+        );
+        let err = svc_of(
+            &role_()
+                .q([metadata(11, Some(false), Some("BLOCKED"), Some("tenant:manager"))])
+                .state(),
+        )
+        .assign_roles_to_user(req(7, vec![11]))
+        .await
+        .unwrap_err();
+        assert_eq!(err.message(), "blocked-sync role cannot be assigned");
+        let err = svc_of(
+            &role_()
+                .q([metadata(11, Some(false), Some("AUTO"), Some("platform:admin"))])
+                .state(),
+        )
+        .assign_roles_to_user(req(7, vec![11]))
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                tonic::Code::PermissionDenied,
+                "platform admin template role cannot be assigned"
+            )
+        );
+        // A failing role or metadata lookup surfaces as Internal.
+        let err = svc_of(&user_().q_err(db_err()).state())
+            .assign_roles_to_user(req(7, vec![11]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        let err = svc_of(&role_().q_err(db_err()).state())
+            .assign_roles_to_user(req(7, vec![11]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        // The happy path: clear then bind, in one transaction. A role
+        // without metadata flags passes on the defaults.
+        let state = Script::new()
+            .q([user(7, 3)])
+            .q([role(11, 3, None)])
+            .q([metadata(11, Some(false), Some("AUTO"), Some("tenant:user"))])
+            .q([role(12, 3, None)])
+            .q([metadata(12, None, None, None)])
+            .exec(1)
+            .q([binding(1, 7, 11)])
+            .q([binding(2, 7, 12)])
+            .state();
+        svc_of(&state)
+            .assign_roles_to_user(req(7, vec![11, 12]))
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 10);
+        assert_eq!(log[5], "BEGIN");
+        assert!(
+            log[6].starts_with("DELETE FROM \"sys_user_roles\""),
+            "{}",
+            log[6]
+        );
+        assert!(
+            log[7].starts_with("INSERT INTO \"sys_user_roles\""),
+            "{}",
+            log[7]
+        );
+        assert!(
+            log[8].starts_with("INSERT INTO \"sys_user_roles\""),
+            "{}",
+            log[8]
+        );
+        assert_eq!(log[9], "COMMIT");
+        // A failing write surfaces as Internal.
+        let state = Script::new()
+            .q([user(7, 3)])
+            .q([role(11, 3, None)])
+            .q([metadata(11, None, None, None)])
+            .state();
+        let err = svc_of(&state)
+            .assign_roles_to_user(req(7, vec![11]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn unassign_roles_scopes_the_delete_to_the_tenant() {
+        let req = |user_id: i64, role_ids: Vec<i64>, tenant: &'static str| {
+            with_headers(
+                Request::new(UnassignRolesFromUserRequest {
+                    user_id,
+                    role_ids,
+                    ..Default::default()
+                }),
+                &[("x-tenant-id", tenant)],
+            )
+        };
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .unassign_roles_from_user(req(0, vec![11], "0"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "invalid parameter"),
+        );
+        let err = svc
+            .unassign_roles_from_user(req(7, vec![], "0"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "invalid parameter");
+        // A tenant operator's delete carries the tenant predicate.
+        let state = Script::new().exec(2).state();
+        let resp = svc_of(&state)
+            .unassign_roles_from_user(req(7, vec![11, 12], "3"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.removed_role_ids, [11, 12]);
+        assert!(resp.not_found_role_ids.is_empty());
+        let log = sql_log(&state.db);
+        assert!(
+            log[0].starts_with("DELETE FROM \"sys_user_roles\""),
+            "{}",
+            log[0]
+        );
+        assert!(log[0].contains("\"tenant_id\" = "), "{}", log[0]);
+        assert!(log[0].contains("\"role_id\" IN ("), "{}", log[0]);
+        // Platform callers delete across tenants.
+        let state = Script::new().exec(1).state();
+        svc_of(&state)
+            .unassign_roles_from_user(req(7, vec![11], "0"))
+            .await
+            .unwrap();
+        assert!(!sql_log(&state.db)[0].contains("\"tenant_id\" = "));
+        let err = svc
+            .unassign_roles_from_user(req(7, vec![11], "0"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── the private helpers ───────────────────────────────────────────
+
+    #[tokio::test]
+    async fn parent_binding_and_cycle_check_in_isolation() {
+        let bare = state_bare();
+        // A root parent passes without a lookup.
+        RoleService::validate_parent_binding(&bare.db, 11, 0, 3, &[1])
+            .await
+            .unwrap();
+        RoleService::ensure_no_role_cycle(&bare.db, 11, 0)
+            .await
+            .unwrap();
+        assert!(sql_log(&bare.db).is_empty());
+        // The cycle check walks the chain and stops at a break.
+        let state = Script::new()
+            .q([role(12, 3, Some(13))])
+            .q([role(13, 3, None)])
+            .state();
+        RoleService::ensure_no_role_cycle(&state.db, 11, 12)
+            .await
+            .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 2);
+        let state = Script::new().q([role(12, 3, Some(13))]).state();
+        RoleService::ensure_no_role_cycle(&state.db, 11, 12)
+            .await
+            .unwrap();
+        // A parent in another tenant is refused before the cap check.
+        let state = Script::new().q([role(12, 9, None)]).state();
+        let err = RoleService::validate_parent_binding(&state.db, 11, 12, 3, &[1])
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "parent role must belong to the same tenant");
+        assert_eq!(sql_log(&state.db).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn name_lookups_are_empty_on_empty_input_and_best_effort() {
+        let bare = state_bare();
+        // Tenant 0 and no parent: no lookup at all.
+        assert!(tenant_names_of(&bare.db, &[role(11, 0, None)])
+            .await
+            .is_empty());
+        assert!(parent_names_of(&bare.db, &[role(11, 0, None)])
+            .await
+            .is_empty());
+        // A failing lookup answers empty.
+        assert!(tenant_names_of(&bare.db, &[role(11, 3, None)])
+            .await
+            .is_empty());
+        assert!(parent_names_of(&bare.db, &[role(11, 0, Some(10))])
+            .await
+            .is_empty());
+        // Nameless rows contribute nothing.
+        let state = Script::new()
+            .q([sys_roles::Model {
+                name: None,
+                ..role(10, 3, None)
+            }])
+            .state();
+        assert!(parent_names_of(&state.db, &[role(11, 3, Some(10))])
+            .await
+            .is_empty());
+        let state = Script::new()
+            .q([role(10, 3, None)])
+            .q([sys_tenants::Model {
+                name: None,
+                ..tenant(3)
+            }])
+            .state();
+        let parents = parent_names_of(&state.db, &[role(11, 3, Some(10))]).await;
+        assert_eq!(parents.get(&10).map(String::as_str), Some("角色10"));
+        assert!(tenant_names_of(&state.db, &[role(11, 3, None)])
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn target_user_validation_reads_the_scope() {
+        let state = Script::new()
+            .q([user(7, 2)])
+            .q([user(7, 2)])
+            .q([user(7, 2)])
+            .state();
+        assert_eq!(
+            validate_target_user_tenant(&state.db, 0, 7)
+                .await
+                .unwrap()
+                .id,
+            7
+        );
+        assert_eq!(
+            validate_target_user_tenant(&state.db, 2, 7)
+                .await
+                .unwrap()
+                .id,
+            7
+        );
+        let err = validate_target_user_tenant(&state.db, 3, 7)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                tonic::Code::PermissionDenied,
+                "cannot access a user in another tenant"
+            )
+        );
+        let err = validate_target_user_tenant(&Script::new().none().state().db, 0, 7)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "target user not found")
+        );
+        let err = validate_target_user_tenant(&state_bare().db, 0, 7)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn can_assign_role_reads_every_gate() {
+        // A platform caller may reach any tenant's role; a role without
+        // metadata flags passes on the defaults.
+        let state = Script::new()
+            .q([role(11, 2, None)])
+            .q([metadata(11, None, None, None)])
+            .state();
+        can_assign_role(&state.db, 0, 11).await.unwrap();
+        assert!(
+            sql_log(&state.db)[1].contains("\"sys_role_metadata\""),
+            "the metadata gate reads its own table"
+        );
+        // A failing metadata lookup surfaces as Internal.
+        let state = Script::new().q([role(11, 0, None)]).q_err(db_err()).state();
+        let err = can_assign_role(&state.db, 0, 11).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        let err = can_assign_role(&state_bare().db, 0, 11).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

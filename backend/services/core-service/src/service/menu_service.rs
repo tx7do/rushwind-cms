@@ -337,3 +337,260 @@ mod tests {
         assert_eq!(p.parent_id, Some(0));
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use proto::proto::permission::service::v1::delete_menu_request::QueryBy as DeleteBy;
+    use proto::proto::permission::service::v1::get_menu_request::QueryBy as GetBy;
+    use proto::proto::permission::service::v1::menu_service_server::MenuService as _;
+    use proto::proto::permission::service::v1::{
+        CreateMenuRequest, DeleteMenuRequest, GetMenuRequest, Menu, MenuMeta, UpdateMenuRequest,
+    };
+    use proto::proto::pagination::PagingRequest;
+    use std::sync::Arc;
+
+    fn mrow(id: i64, parent: Option<i64>) -> sys_menus::Model {
+        sys_menus::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            remark: None,
+            status: "ON".into(),
+            tenant_id: Some(0),
+            r#type: Some("MENU".into()),
+            path: Some(format!("/p{id}")),
+            redirect: None,
+            alias: None,
+            name: Some(format!("n{id}")),
+            component: Some("BasicLayout".into()),
+            meta: None,
+            parent_id: parent,
+        }
+    }
+
+    #[tokio::test]
+    async fn list_maps_the_paged_rows_and_their_total() {
+        let state = Script::new().q([count_row(1)]).q([mrow(1, None)]).state();
+        let svc = MenuService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        assert_eq!(resp.items[0].id, Some(1));
+        assert_eq!(resp.items[0].status, Some(1));
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("COUNT(*)"), "{}", log[0]);
+        assert!(log[1].starts_with("SELECT"), "{}", log[1]);
+        // The page query failing answers Internal.
+        let svc = MenuService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn count_reads_the_aggregate() {
+        let svc = MenuService {
+            state: Script::new().q([count_row(12)]).state(),
+        };
+        let resp = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.count, 12);
+        let svc = MenuService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_loads_the_row_and_its_children() {
+        let req = |q: Option<GetBy>| {
+            Request::new(GetMenuRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        // The children ride the parent_id query after the row.
+        let state = Script::new()
+            .q([mrow(1, None)])
+            .q([mrow(2, Some(1)), mrow(3, Some(1))])
+            .state();
+        let svc = MenuService {
+            state: Arc::clone(&state),
+        };
+        let got = svc.get(req(Some(GetBy::Id(1)))).await.unwrap().into_inner();
+        assert_eq!(got.id, Some(1));
+        assert_eq!(got.children.len(), 2);
+        assert_eq!(got.children[0].parent_id, Some(1));
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[1].contains("\"parent_id\""), "{}", log[1]);
+
+        let svc = MenuService { state: state_bare() };
+        let err = svc.get(req(None)).await.unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+        // A leaf has no children (the empty batch answers).
+        let svc = MenuService {
+            state: Script::new().q([mrow(4, None)]).none().state(),
+        };
+        let got = svc.get(req(Some(GetBy::Id(4)))).await.unwrap().into_inner();
+        assert!(got.children.is_empty());
+        // A missing row is the repo's not-found answer.
+        let svc = MenuService {
+            state: Script::new().none().state(),
+        };
+        let err = svc.get(req(Some(GetBy::Id(9)))).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn create_inserts_the_menu_with_its_meta() {
+        let svc = MenuService { state: state_bare() };
+        let err = svc
+            .create(Request::new(CreateMenuRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        let state = Script::new().q([mrow(9, Some(0))]).state();
+        let svc = MenuService {
+            state: Arc::clone(&state),
+        };
+        svc.create(Request::new(CreateMenuRequest {
+            data: Some(Menu {
+                path: Some("/new".into()),
+                name: Some("n9".into()),
+                meta: Some(MenuMeta {
+                    title: Some("新菜单".into()),
+                    ..Default::default()
+                }),
+                parent_id: Some(0),
+                ..Default::default()
+            }),
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("INSERT INTO \"sys_menus\""), "{}", log[0]);
+        assert!(log[0].contains("\"meta\""), "{}", log[0]);
+        // A failing insert surfaces as Internal.
+        let svc = MenuService { state: state_bare() };
+        let err = svc
+            .create(Request::new(CreateMenuRequest {
+                data: Some(Menu::default()),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn update_patches_the_present_fields() {
+        let state = Script::new().q([mrow(1, None)]).q([mrow(1, None)]).state();
+        let svc = MenuService {
+            state: Arc::clone(&state),
+        };
+        svc.update(Request::new(UpdateMenuRequest {
+            id: 1,
+            data: Some(Menu {
+                path: Some("/changed".into()),
+                name: Some("改名".into()),
+                meta: Some(MenuMeta {
+                    title: Some("改标题".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains(r#"WHERE "sys_menus"."id" = $1"#), "{}", log[0]);
+        assert!(log[1].starts_with("UPDATE \"sys_menus\""), "{}", log[1]);
+        assert!(log[1].contains("\"path\""), "{}", log[1]);
+
+        // No data: still the timestamp-only write.
+        let state = Script::new().q([mrow(1, None)]).q([mrow(1, None)]).state();
+        let svc = MenuService {
+            state: Arc::clone(&state),
+        };
+        svc.update(Request::new(UpdateMenuRequest {
+            id: 1,
+            data: None,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 2);
+
+        // A missing row is not found.
+        let svc = MenuService {
+            state: Script::new().none().state(),
+        };
+        let err = svc
+            .update(Request::new(UpdateMenuRequest {
+                id: 1,
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn delete_requires_the_id_discriminator() {
+        let svc = MenuService { state: state_bare() };
+        let err = svc
+            .delete(Request::new(DeleteMenuRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+
+        let state = Script::new().exec(1).state();
+        let svc = MenuService {
+            state: Arc::clone(&state),
+        };
+        svc.delete(Request::new(DeleteMenuRequest {
+            query_by: Some(DeleteBy::Id(1)),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_menus\""));
+        let svc = MenuService { state: state_bare() };
+        let err = svc
+            .delete(Request::new(DeleteMenuRequest {
+                query_by: Some(DeleteBy::Id(1)),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

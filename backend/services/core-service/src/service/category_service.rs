@@ -381,3 +381,411 @@ pub(crate) async fn upsert_category_translation_row(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{
+        category, category_translation, count_row, db_err, sql_log, state_bare, Script,
+    };
+    use contentv1::category_service_server::CategoryService as _;
+    use contentv1::delete_category_translation_request::QueryBy as DeleteBy;
+    use contentv1::get_category_request::QueryBy;
+    use contentv1::{
+        CategoryTranslation, CategoryTranslationExistsRequest, CreateCategoryRequest,
+        CreateCategoryTranslationRequest, DeleteCategoryRequest, DeleteCategoryTranslationRequest,
+        GetCategoryRequest, UpdateCategoryRequest, UpdateCategoryTranslationRequest,
+    };
+    use proto::proto::pagination::PagingRequest;
+    use std::sync::Arc;
+
+    fn translation(lang: &str) -> CategoryTranslation {
+        CategoryTranslation {
+            language_code: Some(lang.into()),
+            name: Some("News".into()),
+            slug: Some("news".into()),
+            ..Default::default()
+        }
+    }
+
+    fn svc_of(state: &Arc<AppState>) -> CategoryService {
+        CategoryService {
+            state: Arc::clone(state),
+        }
+    }
+
+    #[tokio::test]
+    async fn list_joins_the_translations_per_row() {
+        let state = Script::new()
+            .q([count_row(2)])
+            .q([category(1), category(2)])
+            .q([category_translation(10, 1)])
+            .none()
+            .state();
+        let svc = svc_of(&state);
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 2);
+        let (first, second) = (&resp.items[0], &resp.items[1]);
+        assert_eq!(first.status, Some(1));
+        assert_eq!(first.translations.len(), 1);
+        assert_eq!(first.available_languages, ["zh-CN"]);
+        assert_eq!(first.post_count, Some(3));
+        assert!(second.translations.is_empty());
+        // The translations load per row, after the page.
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 4);
+        assert!(log[2].contains("\"category_translations\""), "{}", log[2]);
+        // The page query failing answers Internal.
+        let svc = svc_of(&Script::new().q_err(db_err()).state());
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_loads_the_row_and_its_translations() {
+        let req = |q: Option<QueryBy>| Request::new(GetCategoryRequest {
+            query_by: q,
+            ..Default::default()
+        });
+        let svc = svc_of(
+            &Script::new()
+                .q([category(5)])
+                .q([category_translation(1, 5)])
+                .state(),
+        );
+        let got = svc.get(req(Some(QueryBy::Id(5)))).await.unwrap().into_inner();
+        assert_eq!(got.id, Some(5));
+        assert_eq!(got.code.as_deref(), Some("cat-5"));
+        assert_eq!(got.translations[0].name.as_deref(), Some("新闻"));
+
+        let svc = svc_of(&state_bare());
+        let err = svc.get(req(None)).await.unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+        let svc = svc_of(&Script::new().none().state());
+        let err = svc.get(req(Some(QueryBy::Id(5)))).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn create_writes_the_row_then_each_translation() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create(Request::new(CreateCategoryRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        // The stored status is the enum NAME of the proto value.
+        let state = Script::new()
+            .q([category(9)])
+            .q([category_translation(1, 9)])
+            .none()
+            .state();
+        let svc = svc_of(&state);
+        let created = svc
+            .create(Request::new(CreateCategoryRequest {
+                data: Some(contentv1::Category {
+                    status: Some(2),
+                    is_nav: Some(false),
+                    translations: vec![translation("en")],
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(created.id, Some(9));
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 3);
+        assert!(log[0].starts_with("INSERT INTO \"categories\""), "{}", log[0]);
+        assert!(
+            log[1].starts_with("INSERT INTO \"category_translations\""),
+            "{}",
+            log[1]
+        );
+        // An out-of-table status value falls back to the active name.
+        let svc = svc_of(&Script::new().q([category(9)]).none().state());
+        svc.create(Request::new(CreateCategoryRequest {
+            data: Some(contentv1::Category {
+                status: Some(77),
+                ..Default::default()
+            }),
+        }))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_patches_and_upserts_the_embedded_translations() {
+        let mut written = category(4);
+        written.sort_order = Some(8);
+        let state = Script::new()
+            .q([category(4)])
+            .q([written])
+            .q([category_translation(1, 4)])
+            .q([category_translation(1, 4)])
+            .none()
+            .q([category_translation(2, 4)])
+            .q([category_translation(1, 4)])
+            .state();
+        let svc = svc_of(&state);
+        let updated = svc
+            .update(Request::new(UpdateCategoryRequest {
+                id: 4,
+                data: Some(contentv1::Category {
+                    status: Some(2),
+                    sort_order: Some(8),
+                    icon: Some("star".into()),
+                    thumbnail: Some("t.png".into()),
+                    // An existing language updates in place; a new one
+                    // inserts; an empty language is skipped.
+                    translations: vec![translation("zh-CN"), translation(""), translation("en")],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(updated.sort_order, Some(8));
+        let log = sql_log(&state.db);
+        // find, update, then per translation (find + write), then the reload.
+        assert_eq!(log.len(), 7);
+        assert!(log[1].starts_with("UPDATE \"categories\""), "{}", log[1]);
+        assert!(
+            log[2].contains(r#"WHERE "category_translations"."category_id" = $1"#),
+            "{}",
+            log[2]
+        );
+        assert!(log[3].starts_with("UPDATE \"category_translations\""), "{}", log[3]);
+        assert!(log[5].starts_with("INSERT INTO \"category_translations\""), "{}", log[5]);
+        assert!(log[6].starts_with("SELECT"), "{}", log[6]);
+
+        // No data: the timestamp-only write, no translation pass.
+        let svc = svc_of(&Script::new().q([category(4)]).q([category(4)]).none().state());
+        svc.update(Request::new(UpdateCategoryRequest {
+            id: 4,
+            data: None,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        // A missing row is not found.
+        let svc = svc_of(&Script::new().none().state());
+        let err = svc
+            .update(Request::new(UpdateCategoryRequest {
+                id: 4,
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn delete_requires_the_id_discriminator() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .delete(Request::new(DeleteCategoryRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+
+        let state = Script::new().exec(1).state();
+        let svc = svc_of(&state);
+        svc.delete(Request::new(DeleteCategoryRequest {
+            query_by: Some(contentv1::delete_category_request::QueryBy::Id(4)),
+        }))
+        .await
+        .unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"categories\""));
+    }
+
+    #[tokio::test]
+    async fn translation_faces_count_get_and_write() {
+        // exists: the (category, language) count decides.
+        let svc = svc_of(&Script::new().q([count_row(0)]).state());
+        let resp = svc
+            .translation_exists(Request::new(CategoryTranslationExistsRequest {
+                category_id: 4,
+                language_code: "en".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!resp.exists);
+        let svc = svc_of(&Script::new().q([count_row(1)]).state());
+        assert!(svc
+            .translation_exists(Request::new(CategoryTranslationExistsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner()
+            .exists);
+
+        // get: a hit maps; a miss answers the empty message (a code
+        // query degrades to id 0).
+        let svc = svc_of(&Script::new().q([category_translation(3, 4)]).state());
+        let got = svc
+            .get_translation(Request::new(GetCategoryRequest {
+                query_by: Some(QueryBy::Id(4)),
+                locale: Some("zh-CN".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(3));
+        assert_eq!(got.name.as_deref(), Some("新闻"));
+        let svc = svc_of(&Script::new().none().state());
+        let got = svc
+            .get_translation(Request::new(GetCategoryRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got, CategoryTranslation::default());
+
+        // create: the data, the language code, and the main id are all
+        // mandatory; the happy path writes one row.
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create_translation(Request::new(CreateCategoryTranslationRequest {
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create_translation(Request::new(CreateCategoryTranslationRequest {
+                category_id: 4,
+                data: Some(translation("")),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "language code is required");
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create_translation(Request::new(CreateCategoryTranslationRequest {
+                data: Some(translation("en")),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "post id is required");
+        let svc = svc_of(&Script::new().q([category_translation(9, 4)]).state());
+        let created = svc
+            .create_translation(Request::new(CreateCategoryTranslationRequest {
+                category_id: 4,
+                data: Some(translation("en")),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(created.id, Some(9));
+    }
+
+    #[tokio::test]
+    async fn translation_update_follows_the_allow_missing_switch() {
+        let update = |allow_missing: bool| {
+            Request::new(UpdateCategoryTranslationRequest {
+                id: 3,
+                allow_missing: Some(allow_missing),
+                data: Some(CategoryTranslation {
+                    category_id: Some(4),
+                    ..translation("zh-CN")
+                }),
+                ..Default::default()
+            })
+        };
+        // The guards.
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .update_translation(Request::new(UpdateCategoryTranslationRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .update_translation(Request::new(UpdateCategoryTranslationRequest {
+                data: Some(translation("")),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "language code is required");
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .update_translation(Request::new(UpdateCategoryTranslationRequest {
+                data: Some(translation("en")),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "post id is required");
+
+        // Missing translation without the switch: not found; with it: an
+        // insert.
+        let svc = svc_of(&Script::new().q([count_row(0)]).state());
+        let err = svc.update_translation(update(false)).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let svc = svc_of(&Script::new().q([count_row(0)]).q([category_translation(3, 4)]).state());
+        let got = svc.update_translation(update(true)).await.unwrap().into_inner();
+        assert_eq!(got.id, Some(3));
+
+        // Present: the row by id updates; a vanished id is not found.
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([category_translation(3, 4)])
+            .q([category_translation(3, 4)])
+            .state();
+        let svc = svc_of(&state);
+        let got = svc.update_translation(update(false)).await.unwrap().into_inner();
+        assert_eq!(got.id, Some(3));
+        assert!(sql_log(&state.db)[2].starts_with("UPDATE \"category_translations\""));
+        let svc = svc_of(&Script::new().q([count_row(1)]).none().state());
+        let err = svc.update_translation(update(false)).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn translation_delete_validates_the_id_mode_only() {
+        let del = |q: Option<DeleteBy>| Request::new(DeleteCategoryTranslationRequest { query_by: q });
+        let svc = svc_of(&state_bare());
+        let err = svc.delete_translation(del(None)).await.unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+        let svc = svc_of(&state_bare());
+        let err = svc.delete_translation(del(Some(DeleteBy::Id(0)))).await.unwrap_err();
+        assert_eq!(err.message(), "id is required for delete category translation");
+
+        // Both modes delete (the identifier form is taken as-is).
+        let state = Script::new().exec(1).state();
+        let svc = svc_of(&state);
+        svc.delete_translation(del(Some(DeleteBy::Id(3)))).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"category_translations\""));
+        let state = Script::new().exec(1).state();
+        let svc = svc_of(&state);
+        svc.delete_translation(del(Some(DeleteBy::Identifier(
+            contentv1::CategoryTranslationIdentifier {
+                category_id: 4,
+                language_code: "en".into(),
+            },
+        ))))
+        .await
+        .unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"category_translations\""));
+        // A delete with nothing queued surfaces as Internal.
+        let svc = svc_of(&state_bare());
+        let err = svc.delete_translation(del(Some(DeleteBy::Id(3)))).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}
+

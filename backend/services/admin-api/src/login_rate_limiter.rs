@@ -115,21 +115,26 @@ pub async fn reset(redis: &ConnectionManager, ip: &str, username: &str) {
 mod tests {
     use super::*;
 
-    /// Live-Redis pin for the counter arc (dual-dimension keys, the
-    /// lockout threshold, the reset). Skips unless `RUSHWIND_TEST_REDIS_URL`
-    /// carries a DSN — CI runs without one and passes vacuously.
-    async fn redis_of() -> Option<ConnectionManager> {
-        let url = std::env::var("RUSHWIND_TEST_REDIS_URL").ok()?;
-        let client = redis::Client::open(url).ok()?;
-        client.get_connection_manager().await.ok()
+    /// A live store for the faces under test: an env-pinned Redis wins
+    /// (`RUSHWIND_TEST_REDIS_URL`), otherwise the in-process fake
+    /// (the exact command surface these faces use).
+    async fn redis_of() -> ConnectionManager {
+        if let Ok(url) = std::env::var("RUSHWIND_TEST_REDIS_URL") {
+            if let Ok(client) = redis::Client::open(url) {
+                if let Ok(conn) = client.get_connection_manager().await {
+                    return conn;
+                }
+            }
+        }
+        testkit::fake_redis::FakeRedis::start()
+            .await
+            .manager()
+            .await
     }
 
     #[tokio::test]
     async fn counter_locks_at_threshold_and_resets() {
-        let Some(redis) = redis_of().await else {
-            eprintln!("skipped: RUSHWIND_TEST_REDIS_URL not set");
-            return;
-        };
+        let redis = redis_of().await;
         // A unique username dimension per run: the ip dimension stays
         // empty (skipped) so repeated runs never share counters.
         let user = format!("rl_test_{}", uuid::Uuid::now_v7().simple());
@@ -164,13 +169,7 @@ mod tests {
     async fn empty_dimensions_skip_counters() {
         // No ip, no username → no keys → nothing locks (the reference
         // skips empty dimensions the same way).
-        let redis = match redis_of().await {
-            Some(r) => r,
-            None => {
-                eprintln!("skipped: RUSHWIND_TEST_REDIS_URL not set");
-                return;
-            }
-        };
+        let redis = redis_of().await;
         assert!(!check_and_incr(&redis, "", "").await);
         assert!(!is_locked(&redis, "", "").await);
         assert_eq!(failure_attempts(&redis, "", "").await, 0);

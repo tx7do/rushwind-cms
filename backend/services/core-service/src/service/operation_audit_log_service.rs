@@ -201,3 +201,176 @@ mod tests {
         assert_eq!(sensitive_level_num(None), None);
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use auditv1::get_operation_audit_log_request::QueryBy;
+    use auditv1::operation_audit_log_service_server::OperationAuditLogService as _;
+    use auditv1::{CreateOperationAuditLogRequest, GetOperationAuditLogRequest, OperationAuditLog};
+    use proto::proto::pagination::PagingRequest;
+    use std::sync::Arc;
+
+    fn op_row(id: i64) -> store::entities::sys_operation_audit_logs::Model {
+        store::entities::sys_operation_audit_logs::Model {
+            id,
+            created_at: None,
+            tenant_id: Some(0),
+            user_id: Some(7),
+            username: Some("admin".into()),
+            resource_type: Some("role".into()),
+            resource_id: Some("3".into()),
+            action: Some("CREATE".into()),
+            before_data: None,
+            after_data: None,
+            sensitive_level: Some("PUBLIC".into()),
+            request_id: Some("req-1".into()),
+            trace_id: None,
+            success: Some(true),
+            failure_reason: None,
+            ip_address: Some("127.0.0.1".into()),
+            geo_location: None,
+            device_info: None,
+            log_hash: None,
+            signature: None,
+        }
+    }
+
+    #[test]
+    fn operation_audit_proto_maps_the_varchar_names_back_to_ordinals() {
+        let got = operation_audit_proto(op_row(1));
+        assert_eq!(got.id, Some(1));
+        assert_eq!(got.action, Some(1));
+        assert_eq!(got.sensitive_level, Some(1));
+        assert_eq!(got.success, Some(true));
+        assert_eq!(got.resource_type.as_deref(), Some("role"));
+
+        // Foreign varchars read as absent on both columns.
+        let mut junk = op_row(2);
+        junk.action = Some("LOGIN".into());
+        junk.sensitive_level = Some("1".into());
+        let got = operation_audit_proto(junk);
+        assert_eq!(got.action, None);
+        assert_eq!(got.sensitive_level, None);
+    }
+
+    #[tokio::test]
+    async fn insert_operation_audit_stamps_and_writes_the_row() {
+        let state = Script::new().q([op_row(1)]).state();
+        insert_operation_audit(
+            &state.db,
+            OperationAuditLog {
+                action: Some(3),
+                sensitive_level: Some(4),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_operation_audit_logs\""),
+            "{}",
+            log[0]
+        );
+        // Unknown ordinals write NULL — the insert still lands.
+        let state = Script::new().q([op_row(2)]).state();
+        insert_operation_audit(
+            &state.db,
+            OperationAuditLog {
+                action: Some(0),
+                sensitive_level: Some(-1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // The write failing surfaces as Internal.
+        let bare = state_bare();
+        let err = insert_operation_audit(&bare.db, OperationAuditLog::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn list_maps_the_paged_rows_and_their_total() {
+        let state = Script::new().q([count_row(1)]).q([op_row(1)]).state();
+        let svc = OperationAuditLogService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        assert_eq!(resp.items[0].id, Some(1));
+        assert_eq!(resp.items[0].resource_id.as_deref(), Some("3"));
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("COUNT(*)"), "{}", log[0]);
+        // The page query failing answers Internal.
+        let svc = OperationAuditLogService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_resolves_only_by_id() {
+        let req = |q: Option<QueryBy>| {
+            Request::new(GetOperationAuditLogRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let svc = OperationAuditLogService {
+            state: Script::new().q([op_row(2)]).state(),
+        };
+        let got = svc.get(req(Some(QueryBy::Id(2)))).await.unwrap().into_inner();
+        assert_eq!(got.id, Some(2));
+
+        let svc = OperationAuditLogService { state: state_bare() };
+        let err = svc.get(req(None)).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        let svc = OperationAuditLogService {
+            state: Script::new().none().state(),
+        };
+        let err = svc.get(req(Some(QueryBy::Id(9)))).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn create_requires_the_data_and_writes() {
+        let svc = OperationAuditLogService { state: state_bare() };
+        let err = svc
+            .create(Request::new(CreateOperationAuditLogRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        let state = Script::new().q([op_row(3)]).state();
+        let svc = OperationAuditLogService {
+            state: Arc::clone(&state),
+        };
+        svc.create(Request::new(CreateOperationAuditLogRequest {
+            data: Some(OperationAuditLog {
+                resource_type: Some("user".into()),
+                ..Default::default()
+            }),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 1);
+    }
+}

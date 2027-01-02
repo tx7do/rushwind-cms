@@ -65,3 +65,140 @@ pub async fn internal_message_category_descendant_ids(
     }
     Ok(ids)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+
+    fn cat(id: i64, parent: Option<i64>) -> internal_message_categories::Model {
+        internal_message_categories::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            is_enabled: Some(true),
+            sort_order: None,
+            path: None,
+            remark: None,
+            tenant_id: Some(0),
+            name: Some(format!("c{id}")),
+            code: None,
+            icon_url: None,
+            depth: Some(0),
+            parent_id: parent,
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_message_categories_by_id_hits_misses_and_fails() {
+        let state = Script::new().q([cat(1, None)]).state();
+        let got = internal_message_categories_by_id(&state.db, 1).await.unwrap();
+        assert_eq!(got.id, 1);
+
+        let state = Script::new().none().state();
+        let err = internal_message_categories_by_id(&state.db, 9).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "internal message categories not found")
+        );
+        let err = internal_message_categories_by_id(&state_bare().db, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_and_update_ride_the_returning_queue() {
+        let state = Script::new().q([cat(2, None)]).state();
+        let got = insert_internal_message_categories(
+            &state.db,
+            internal_message_categories::ActiveModel {
+                name: sea_orm::Set(Some("c".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.id, 2);
+        assert!(
+            sql_log(&state.db)[0]
+                .starts_with("INSERT INTO \"internal_message_categories\"")
+        );
+        let err = insert_internal_message_categories(&state_bare().db, Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let mut ret = cat(3, None);
+        ret.name = Some("新".into());
+        let state = Script::new().q([ret]).state();
+        let mut a: internal_message_categories::ActiveModel = cat(3, None).into();
+        a.name = sea_orm::Set(Some("新".into()));
+        let got = update_internal_message_categories(&state.db, a).await.unwrap();
+        assert_eq!(got.name.as_deref(), Some("新"));
+        assert!(
+            sql_log(&state.db)[0].starts_with("UPDATE \"internal_message_categories\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_internal_message_categories_sweeps_one_row() {
+        let state = Script::new().exec(1).state();
+        delete_internal_message_categories(&state.db, 1).await.unwrap();
+        assert!(
+            sql_log(&state.db)[0]
+                .starts_with("DELETE FROM \"internal_message_categories\"")
+        );
+        let err = delete_internal_message_categories(&state_bare().db, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn descendant_ids_walks_level_by_level_and_excludes_the_root() {
+        // Two children with no grandchildren: one frontier round + the
+        // empty miss.
+        let state = Script::new()
+            .q([cat(2, Some(1)), cat(3, Some(1))])
+            .none()
+            .state();
+        let got = internal_message_category_descendant_ids(&state.db, 1).await.unwrap();
+        assert_eq!(got, [2, 3]);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("\"parent_id\""), "{}", log[0]);
+
+        // A deep chain walks until the frontier empties.
+        let state = Script::new()
+            .q([cat(2, Some(1))])
+            .q([cat(3, Some(2)), cat(4, Some(2))])
+            .none()
+            .state();
+        let got = internal_message_category_descendant_ids(&state.db, 1).await.unwrap();
+        assert_eq!(got, [2, 3, 4]);
+
+        // A row pointing back at the root never re-enters the frontier.
+        let state = Script::new()
+            .q([cat(2, Some(1)), cat(1, Some(2))])
+            .none()
+            .state();
+        let got = internal_message_category_descendant_ids(&state.db, 1).await.unwrap();
+        assert_eq!(got, [2]);
+
+        // A leaf root has no descendants (a single empty query).
+        let state = Script::new().none().state();
+        let got = internal_message_category_descendant_ids(&state.db, 9).await.unwrap();
+        assert!(got.is_empty());
+
+        // The walk failing surfaces as Internal.
+        let err = internal_message_category_descendant_ids(&state_bare().db, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

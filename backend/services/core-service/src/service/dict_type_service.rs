@@ -158,3 +158,224 @@ impl proto::proto::dict::service::v1::dict_type_service_server::DictTypeService
         Ok(Response::new(pbjson_types::Empty {}))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use proto::proto::dict::service::v1::dict_type_service_server::DictTypeService as _;
+    use proto::proto::dict::service::v1::get_dict_type_request::QueryBy as GetBy;
+    use proto::proto::dict::service::v1::{
+        CreateDictTypeRequest, DeleteDictTypeRequest, DictType, GetDictTypeRequest,
+        UpdateDictTypeRequest,
+    };
+    use proto::proto::pagination::PagingRequest;
+    use std::sync::Arc;
+
+    fn dt_row(id: i64) -> sys_dict_types::Model {
+        sys_dict_types::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            is_enabled: Some(true),
+            sort_order: Some(1),
+            tenant_id: Some(0),
+            type_code: Some(format!("t{id}")),
+            type_name: Some(format!("类型{id}")),
+        }
+    }
+
+    fn dt_data() -> Option<DictType> {
+        Some(DictType {
+            type_code: Some("post_status".into()),
+            type_name: Some("帖子状态".into()),
+            is_enabled: Some(false),
+            sort_order: Some(2),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn list_maps_the_paged_rows_and_their_total() {
+        let state = Script::new().q([count_row(1)]).q([dt_row(1)]).state();
+        let svc = DictTypeService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        let item = &resp.items[0];
+        assert_eq!(item.id, Some(1));
+        assert_eq!(item.type_code.as_deref(), Some("t1"));
+        assert_eq!(item.sort_order, Some(1));
+        assert!(item.is_enabled.unwrap());
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("COUNT(*)"), "{}", log[0]);
+        // The page query failing answers Internal.
+        let svc = DictTypeService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn count_reads_the_aggregate() {
+        let svc = DictTypeService {
+            state: Script::new().q([count_row(3)]).state(),
+        };
+        let resp = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.count, 3);
+        let svc = DictTypeService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_resolves_by_id_or_code_and_refuses_the_rest() {
+        let req = |q: Option<GetBy>| {
+            Request::new(GetDictTypeRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let svc = DictTypeService {
+            state: Script::new().q([dt_row(3)]).state(),
+        };
+        let got = svc.get(req(Some(GetBy::Id(3)))).await.unwrap().into_inner();
+        assert_eq!(got.id, Some(3));
+        // The by-code lookup rides the type-code column.
+        let state = Script::new().q([dt_row(3)]).state();
+        let svc = DictTypeService {
+            state: Arc::clone(&state),
+        };
+        svc.get(req(Some(GetBy::Code("t3".into()))))
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert!(log[0].contains(r#""type_code""#), "{}", log[0]);
+
+        let svc = DictTypeService { state: state_bare() };
+        let err = svc.get(req(None)).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        let svc = DictTypeService {
+            state: Script::new().none().state(),
+        };
+        let err = svc.get(req(Some(GetBy::Id(9)))).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn create_inserts_and_requires_the_data() {
+        let svc = DictTypeService { state: state_bare() };
+        let err = svc
+            .create(Request::new(CreateDictTypeRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        let state = Script::new().q([dt_row(4)]).state();
+        let svc = DictTypeService {
+            state: Arc::clone(&state),
+        };
+        svc.create(Request::new(CreateDictTypeRequest {
+            data: dt_data(),
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("INSERT INTO \"sys_dict_types\""), "{}", log[0]);
+        let svc = DictTypeService { state: state_bare() };
+        let err = svc
+            .create(Request::new(CreateDictTypeRequest {
+                data: dt_data(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn update_patches_the_present_fields() {
+        let state = Script::new().q([dt_row(1)]).q([dt_row(1)]).state();
+        let svc = DictTypeService {
+            state: Arc::clone(&state),
+        };
+        svc.update(Request::new(UpdateDictTypeRequest {
+            id: 1,
+            data: Some(DictType {
+                type_code: Some("new_code".into()),
+                type_name: Some("新名".into()),
+                is_enabled: Some(false),
+                sort_order: Some(7),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[1].starts_with("UPDATE \"sys_dict_types\""), "{}", log[1]);
+        assert!(log[1].contains("\"type_code\""), "{}", log[1]);
+
+        // A missing row is not found.
+        let svc = DictTypeService {
+            state: Script::new().none().state(),
+        };
+        let err = svc
+            .update(Request::new(UpdateDictTypeRequest {
+                id: 1,
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn delete_sweeps_the_id_set() {
+        let state = Script::new().exec(2).state();
+        let svc = DictTypeService {
+            state: Arc::clone(&state),
+        };
+        svc.delete(Request::new(DeleteDictTypeRequest {
+            ids: vec![1, 2],
+        }))
+        .await
+        .unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_dict_types\""));
+        // The statement failing surfaces as Internal.
+        let svc = DictTypeService { state: state_bare() };
+        let err = svc
+            .delete(Request::new(DeleteDictTypeRequest { ids: vec![1] }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

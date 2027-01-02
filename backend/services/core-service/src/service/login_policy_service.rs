@@ -173,3 +173,229 @@ impl authv1::login_policy_service_server::LoginPolicyService for LoginPolicyServ
     }
 }
 use crate::data::login_policy_repo;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use proto::proto::authentication::service::v1::delete_login_policy_request::QueryBy;
+    use proto::proto::authentication::service::v1::get_login_policy_request::QueryBy as GetBy;
+    use proto::proto::authentication::service::v1::login_policy_service_server::LoginPolicyService as _;
+    use proto::proto::authentication::service::v1::{
+        CreateLoginPolicyRequest, DeleteLoginPolicyRequest, GetLoginPolicyRequest, LoginPolicy,
+        UpdateLoginPolicyRequest,
+    };
+    use proto::proto::pagination::PagingRequest;
+    use std::sync::Arc;
+
+    fn lp_row(id: i64) -> sys_login_policies::Model {
+        sys_login_policies::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(0),
+            target_id: Some(7),
+            value: Some("1.2.3.4".into()),
+            reason: Some("blocked".into()),
+            r#type: Some("BLACKLIST".into()),
+            method: Some("IP".into()),
+        }
+    }
+
+    fn lp_data() -> Option<LoginPolicy> {
+        Some(LoginPolicy {
+            target_id: Some(7),
+            r#type: Some(authv1::login_policy::Type::Blacklist as i32),
+            method: Some(authv1::login_policy::Method::Ip as i32),
+            value: Some("10.0.0.1".into()),
+            reason: Some("why".into()),
+            tenant_id: Some(0),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn list_maps_the_paged_rows_and_their_total() {
+        let state = Script::new().q([count_row(1)]).q([lp_row(1)]).state();
+        let svc = LoginPolicyService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        let item = &resp.items[0];
+        assert_eq!(item.id, Some(1));
+        // The stored varchar method reads back its fixed ordinal face.
+        assert_eq!(item.method, Some(1));
+        assert_eq!(item.value.as_deref(), Some("1.2.3.4"));
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("COUNT(*)"), "{}", log[0]);
+        // The page query failing answers Internal.
+        let svc = LoginPolicyService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_resolves_only_by_id() {
+        let req = |q: Option<GetBy>| {
+            Request::new(GetLoginPolicyRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let svc = LoginPolicyService {
+            state: Script::new().q([lp_row(2)]).state(),
+        };
+        let got = svc.get(req(Some(GetBy::Id(2)))).await.unwrap().into_inner();
+        assert_eq!(got.id, Some(2));
+        assert_eq!(got.reason.as_deref(), Some("blocked"));
+
+        let svc = LoginPolicyService { state: state_bare() };
+        let err = svc.get(req(None)).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        let svc = LoginPolicyService {
+            state: Script::new().none().state(),
+        };
+        let err = svc.get(req(Some(GetBy::Id(9)))).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn create_inserts_and_requires_the_data() {
+        let svc = LoginPolicyService { state: state_bare() };
+        let err = svc
+            .create(Request::new(CreateLoginPolicyRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        let state = Script::new().q([lp_row(4)]).state();
+        let svc = LoginPolicyService {
+            state: Arc::clone(&state),
+        };
+        svc.create(Request::new(CreateLoginPolicyRequest {
+            data: lp_data(),
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_login_policies\""),
+            "{}",
+            log[0]
+        );
+        let svc = LoginPolicyService { state: state_bare() };
+        let err = svc
+            .create(Request::new(CreateLoginPolicyRequest {
+                data: lp_data(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn update_follows_the_allow_missing_switch() {
+        let svc = LoginPolicyService { state: state_bare() };
+        let err = svc
+            .update(Request::new(UpdateLoginPolicyRequest {
+                id: 1,
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        let update = |allow_missing: bool| {
+            Request::new(UpdateLoginPolicyRequest {
+                id: 3,
+                allow_missing: Some(allow_missing),
+                data: lp_data(),
+                ..Default::default()
+            })
+        };
+        // Missing without the switch: the bulk update still runs (and
+        // affects nothing).
+        let state = Script::new().exec(0).state();
+        let svc = LoginPolicyService {
+            state: Arc::clone(&state),
+        };
+        svc.update(update(false)).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("UPDATE \"sys_login_policies\""));
+
+        // Missing with the switch: the create fallback (the by-id lookup
+        // misses, then the insert answers through RETURNING).
+        let state = Script::new().none().q([lp_row(3)]).state();
+        let svc = LoginPolicyService {
+            state: Arc::clone(&state),
+        };
+        svc.update(update(true)).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[1].starts_with("INSERT INTO \"sys_login_policies\""), "{}", log[1]);
+
+        // Present with the switch: the plain bulk update.
+        let state = Script::new().q([lp_row(3)]).exec(1).state();
+        let svc = LoginPolicyService {
+            state: Arc::clone(&state),
+        };
+        svc.update(update(true)).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[1].starts_with("UPDATE \"sys_login_policies\""), "{}", log[1]);
+        assert!(log[1].contains("\"value\""), "{}", log[1]);
+
+        // The bulk update failing surfaces as Internal.
+        let svc = LoginPolicyService { state: state_bare() };
+        let err = svc.update(update(false)).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn delete_requires_the_id_discriminator() {
+        let svc = LoginPolicyService { state: state_bare() };
+        let err = svc
+            .delete(Request::new(DeleteLoginPolicyRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+
+        let state = Script::new().exec(1).state();
+        let svc = LoginPolicyService {
+            state: Arc::clone(&state),
+        };
+        svc.delete(Request::new(DeleteLoginPolicyRequest {
+            query_by: Some(QueryBy::Id(2)),
+        }))
+        .await
+        .unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_login_policies\""));
+        let svc = LoginPolicyService { state: state_bare() };
+        let err = svc
+            .delete(Request::new(DeleteLoginPolicyRequest {
+                query_by: Some(QueryBy::Id(2)),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

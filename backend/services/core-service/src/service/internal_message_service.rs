@@ -459,3 +459,552 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use proto::proto::pagination::PagingRequest;
+    use proto::proto::internal_message::service::v1::internal_message_service_server::InternalMessageService as _;
+    use proto::proto::internal_message::service::v1::{
+        CreateInternalMessageRequest, DeleteInternalMessageRequest, GetInternalMessageRequest,
+        InternalMessage as MessageData, RevokeMessageRequest, SendMessageRequest,
+        UpdateInternalMessageRequest,
+    };
+    use std::sync::Arc;
+
+    fn msg_row(id: i64, category: Option<i64>) -> internal_messages::Model {
+        internal_messages::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(0),
+            title: Some(format!("标题{id}")),
+            content: Some("正文".into()),
+            sender_id: 7,
+            category_id: category,
+            status: Some("PUBLISHED".into()),
+            r#type: Some("NOTIFICATION".into()),
+        }
+    }
+
+    fn rcpt_row(id: i64, message_id: i64, uid: i64) -> internal_message_recipients::Model {
+        internal_message_recipients::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            tenant_id: Some(0),
+            message_id: Some(message_id),
+            recipient_user_id: Some(uid),
+            status: Some("RECEIVED".into()),
+            received_at: None,
+            read_at: None,
+        }
+    }
+
+    fn cat_row(id: i64) -> internal_message_categories::Model {
+        internal_message_categories::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            is_enabled: Some(true),
+            sort_order: None,
+            path: None,
+            remark: None,
+            tenant_id: Some(0),
+            name: Some(format!("分类{id}")),
+            code: None,
+            icon_url: None,
+            depth: Some(0),
+            parent_id: None,
+        }
+    }
+
+    fn user_row(id: i64) -> store::entities::sys_users::Model {
+        store::entities::sys_users::Model {
+            id,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            remark: None,
+            tenant_id: Some(0),
+            username: Some(format!("u{id}")),
+            nickname: None,
+            realname: None,
+            email: None,
+            mobile: None,
+            telephone: None,
+            avatar: None,
+            address: None,
+            region: None,
+            description: None,
+            gender: None,
+            last_login_at: None,
+            last_login_ip: None,
+            locked_until: None,
+            status: Some("NORMAL".into()),
+        }
+    }
+
+    /// A request carrying the operator identity.
+    fn authed<T>(msg: T) -> Request<T> {
+        let mut r = Request::new(msg);
+        r.metadata_mut().insert("x-user-id", "7".parse().unwrap());
+        r
+    }
+
+    #[tokio::test]
+    async fn list_message_binds_the_category_names() {
+        // The category ids drive one extra batch load.
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([msg_row(1, Some(3))])
+            .q([cat_row(3)])
+            .state();
+        let svc = InternalMessageService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .list_message(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        assert_eq!(resp.items[0].id, Some(1));
+        assert_eq!(resp.items[0].category_name.as_deref(), Some("分类3"));
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 3);
+        assert!(
+            log[2].contains("\"internal_message_categories\""),
+            "{}",
+            log[2]
+        );
+
+        // No category ids: no extra load. The load failing is folded onto
+        // absent names (the best-effort bind).
+        let state = Script::new().q([count_row(1)]).q([msg_row(2, None)]).state();
+        let svc = InternalMessageService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .list_message(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.items[0].category_name, None);
+        assert_eq!(sql_log(&state.db).len(), 2);
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([msg_row(1, Some(3))])
+            .q_err(db_err())
+            .state();
+        let svc = InternalMessageService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .list_message(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.items[0].category_name, None);
+        // The page query failing answers Internal.
+        let svc = InternalMessageService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .list_message(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_message_requires_the_id_and_binds_the_category() {
+        let req = |q: Option<imv1::get_internal_message_request::QueryBy>| {
+            Request::new(GetInternalMessageRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let svc = InternalMessageService {
+            state: Script::new().q([msg_row(1, Some(3))]).q([cat_row(3)]).state(),
+        };
+        let got = svc.get_message(req(Some(imv1::get_internal_message_request::QueryBy::Id(1))))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(1));
+        assert_eq!(got.category_name.as_deref(), Some("分类3"));
+
+        let svc = InternalMessageService { state: state_bare() };
+        let err = svc.get_message(req(None)).await.unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+        let svc = InternalMessageService {
+            state: Script::new().none().state(),
+        };
+        let err = svc
+            .get_message(req(Some(imv1::get_internal_message_request::QueryBy::Id(9))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn create_message_inserts_the_row() {
+        let svc = InternalMessageService { state: state_bare() };
+        let err = svc
+            .create_message(Request::new(CreateInternalMessageRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "invalid parameter");
+
+        let state = Script::new().q([msg_row(5, None)]).state();
+        let svc = InternalMessageService {
+            state: Arc::clone(&state),
+        };
+        let got = svc
+            .create_message(Request::new(CreateInternalMessageRequest {
+                data: Some(MessageData {
+                    title: Some("新消息".into()),
+                    content: Some("内容".into()),
+                    status: Some(1),
+                    r#type: Some(2),
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(5));
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("INSERT INTO \"internal_messages\""),
+            "{}",
+            log[0]
+        );
+        let svc = InternalMessageService { state: state_bare() };
+        let err = svc
+            .create_message(Request::new(CreateInternalMessageRequest {
+                data: Some(MessageData::default()),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn update_message_follows_allow_missing_and_the_tenant_scope() {
+        let svc = InternalMessageService { state: state_bare() };
+        let err = svc
+            .update_message(Request::new(UpdateInternalMessageRequest {
+                id: 1,
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "invalid parameter");
+
+        // Missing with allow_missing: the create fallback.
+        let state = Script::new().none().q([msg_row(6, None)]).state();
+        let svc = InternalMessageService {
+            state: Arc::clone(&state),
+        };
+        svc.update_message(Request::new(UpdateInternalMessageRequest {
+            id: 6,
+            allow_missing: Some(true),
+            data: Some(MessageData {
+                title: Some("补发".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[1].starts_with("INSERT INTO \"internal_messages\""), "{}", log[1]);
+
+        // Missing without the switch: the silent no-op.
+        let state = Script::new().none().state();
+        let svc = InternalMessageService {
+            state: Arc::clone(&state),
+        };
+        svc.update_message(Request::new(UpdateInternalMessageRequest {
+            id: 1,
+            data: Some(MessageData::default()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 1);
+
+        // A named tenant cannot touch another tenant's row (silent too).
+        let mut request = authed(UpdateInternalMessageRequest {
+            id: 1,
+            data: Some(MessageData::default()),
+            ..Default::default()
+        });
+        request
+            .metadata_mut()
+            .insert("x-tenant-id", "5".parse().unwrap());
+        let mut row = msg_row(1, None);
+        row.tenant_id = Some(9);
+        let state = Script::new().q([row]).state();
+        let svc = InternalMessageService {
+            state: Arc::clone(&state),
+        };
+        svc.update_message(request).await.unwrap();
+        assert_eq!(sql_log(&state.db).len(), 1);
+
+        // The happy path patches and stamps the operator.
+        let state = Script::new().q([msg_row(1, None)]).q([msg_row(1, None)]).state();
+        let svc = InternalMessageService {
+            state: Arc::clone(&state),
+        };
+        svc.update_message(authed(UpdateInternalMessageRequest {
+            id: 1,
+            data: Some(MessageData {
+                title: Some("改标题".into()),
+                status: Some(3),
+                r#type: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(
+            log[1].starts_with("UPDATE \"internal_messages\""),
+            "{}",
+            log[1]
+        );
+        assert!(log[1].contains("\"title\""), "{}", log[1]);
+    }
+
+    #[tokio::test]
+    async fn delete_message_cascades_the_recipients_in_one_transaction() {
+        let svc = InternalMessageService { state: state_bare() };
+        let err = svc
+            .delete_message(Request::new(DeleteInternalMessageRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+        let err = svc
+            .delete_message(Request::new(DeleteInternalMessageRequest {
+                query_by: Some(imv1::delete_internal_message_request::QueryBy::Id(0)),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "invalid parameter");
+
+        let state = Script::new().exec(1).exec(2).state();
+        let svc = InternalMessageService {
+            state: Arc::clone(&state),
+        };
+        svc.delete_message(Request::new(DeleteInternalMessageRequest {
+            query_by: Some(imv1::delete_internal_message_request::QueryBy::Id(4)),
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 4);
+        assert_eq!(log[0], "BEGIN");
+        assert!(
+            log[1].starts_with("DELETE FROM \"internal_messages\""),
+            "{}",
+            log[1]
+        );
+        assert!(
+            log[2].starts_with("DELETE FROM \"internal_message_recipients\""),
+            "{}",
+            log[2]
+        );
+        assert_eq!(log[3], "COMMIT");
+
+        // The first delete failing surfaces as Internal.
+        let svc = InternalMessageService { state: state_bare() };
+        let err = svc
+            .delete_message(Request::new(DeleteInternalMessageRequest {
+                query_by: Some(imv1::delete_internal_message_request::QueryBy::Id(4)),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn send_message_fans_out_and_stamps_the_sse_payload() {
+        // The operator identity is mandatory.
+        let svc = InternalMessageService { state: state_bare() };
+        let err = svc
+            .send_message(Request::new(SendMessageRequest {
+                target_user_ids: vec![7],
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        // No recipients and no broadcast: refused before any write.
+        let svc = InternalMessageService { state: state_bare() };
+        let err = svc
+            .send_message(authed(SendMessageRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "recipients required");
+
+        // Explicit targets: one message row, one recipient row.
+        let state = Script::new()
+            .q([msg_row(11, None)])
+            .q([rcpt_row(21, 11, 7)])
+            .state();
+        let svc = InternalMessageService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .send_message(authed(SendMessageRequest {
+                title: Some("发布".into()),
+                content: "通知内容".into(),
+                target_user_ids: vec![7],
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(resp.metadata().get("x-sse-payload").is_some(), true);
+        assert_eq!(resp.into_inner().message_id, 11);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(
+            log[0].starts_with("INSERT INTO \"internal_messages\""),
+            "{}",
+            log[0]
+        );
+        assert!(
+            log[1].starts_with("INSERT INTO \"internal_message_recipients\""),
+            "{}",
+            log[1]
+        );
+
+        // Broadcast: the active users answer the target set.
+        let state = Script::new()
+            .q([msg_row(12, None)])
+            .q([user_row(7), user_row(8)])
+            .q([rcpt_row(21, 12, 7)])
+            .q([rcpt_row(22, 12, 8)])
+            .state();
+        let svc = InternalMessageService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .send_message(authed(SendMessageRequest {
+                target_all: Some(true),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(resp.into_inner().message_id, 12);
+        assert_eq!(sql_log(&state.db).len(), 4);
+
+        // The message insert failing surfaces as Internal.
+        let svc = InternalMessageService { state: state_bare() };
+        let err = svc
+            .send_message(authed(SendMessageRequest {
+                target_user_ids: vec![7],
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn revoke_message_guards_the_sender() {
+        // The operator identity is mandatory.
+        let svc = InternalMessageService { state: state_bare() };
+        let err = svc
+            .revoke_message(Request::new(RevokeMessageRequest {
+                message_id: 1,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        // A named-tenant operator cannot revoke someone else's message.
+        let mut request = authed(RevokeMessageRequest {
+            message_id: 1,
+            ..Default::default()
+        });
+        request
+            .metadata_mut()
+            .insert("x-tenant-id", "7".parse().unwrap());
+        let mut other = msg_row(1, None);
+        other.sender_id = 99;
+        let svc = InternalMessageService {
+            state: Script::new().q([other]).state(),
+        };
+        let err = svc.revoke_message(request).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                tonic::Code::PermissionDenied,
+                "only the sender can revoke this message"
+            )
+        );
+
+        // A missing message is not found.
+        let svc = InternalMessageService {
+            state: Script::new().none().state(),
+        };
+        let err = svc
+            .revoke_message(authed(RevokeMessageRequest {
+                message_id: 9,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        // The platform context (no tenant header) revokes and cascades.
+        let state = Script::new().q([msg_row(1, None)]).exec(1).exec(1).state();
+        let svc = InternalMessageService {
+            state: Arc::clone(&state),
+        };
+        svc.revoke_message(authed(RevokeMessageRequest {
+            message_id: 1,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 5);
+        assert_eq!(log[0], "BEGIN");
+        assert!(
+            log[2].starts_with("DELETE FROM \"internal_messages\""),
+            "{}",
+            log[2]
+        );
+        assert!(
+            log[3].starts_with("DELETE FROM \"internal_message_recipients\""),
+            "{}",
+            log[3]
+        );
+        assert_eq!(log[4], "COMMIT");
+    }
+}

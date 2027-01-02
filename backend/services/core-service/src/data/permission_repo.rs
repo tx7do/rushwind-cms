@@ -161,3 +161,185 @@ pub async fn delete_by_ids_cascade(
     txn.commit().await.map_err(db_status)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+
+    fn perm(id: i64) -> sys_permissions::Model {
+        sys_permissions::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            status: "ON".into(),
+            description: None,
+            tenant_id: Some(0),
+            name: format!("perm-{id}"),
+            code: format!("task:act-{id}"),
+            group_id: Some(2),
+        }
+    }
+
+    #[tokio::test]
+    async fn permissions_by_id_hits_misses_and_fails() {
+        let state = Script::new().q([perm(1)]).state();
+        let got = permissions_by_id(&state.db, 1).await.unwrap();
+        assert_eq!(got.id, 1);
+        assert_eq!(got.code, "task:act-1");
+
+        // A miss is the repo's not-found answer; a db failure is Internal.
+        let state = Script::new().none().state();
+        let err = permissions_by_id(&state.db, 9).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "permissions not found")
+        );
+        let err = permissions_by_id(&state_bare().db, 1).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_and_update_ride_the_returning_queue() {
+        let state = Script::new().q([perm(2)]).state();
+        let got = insert_permissions(
+            &state.db,
+            sys_permissions::ActiveModel {
+                name: sea_orm::Set("n".into()),
+                code: sea_orm::Set("c".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.id, 2);
+        assert!(sql_log(&state.db)[0].starts_with("INSERT INTO \"sys_permissions\""));
+        let err = insert_permissions(&state_bare().db, Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let mut ret = perm(3);
+        ret.name = "改名".into();
+        let state = Script::new().q([ret]).state();
+        let mut a: sys_permissions::ActiveModel = perm(3).into();
+        a.name = sea_orm::Set("改名".into());
+        let got = update_permissions(&state.db, a).await.unwrap();
+        assert_eq!(got.name, "改名");
+        assert!(sql_log(&state.db)[0].starts_with("UPDATE \"sys_permissions\""));
+    }
+
+    #[tokio::test]
+    async fn delete_permissions_sweeps_one_row() {
+        let state = Script::new().exec(1).state();
+        delete_permissions(&state.db, 1).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_permissions\""));
+        let err = delete_permissions(&state_bare().db, 1).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn truncate_biz_permissions_sweeps_and_best_efforts_the_derived() {
+        // The main delete consumes one exec; the derived sweeps swallow
+        // their failures, so the queue needs nothing more.
+        let state = Script::new().exec(4).state();
+        truncate_biz_permissions(&state.db).await.unwrap();
+        let log = sql_log(&state.db);
+        assert!(log[0].starts_with("DELETE FROM \"sys_permissions\""), "{}", log[0]);
+        assert!(log[0].contains("NOT LIKE"), "{}", log[0]);
+        let err = truncate_biz_permissions(&state_bare().db).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_permissions_bulk_returns_the_rows_in_order() {
+        let state = Script::new().q([perm(1), perm(2)]).state();
+        let got = insert_permissions_bulk(
+            &state.db,
+            vec![
+                sys_permissions::ActiveModel {
+                    name: sea_orm::Set("a".into()),
+                    code: sea_orm::Set("c1".into()),
+                    ..Default::default()
+                },
+                sys_permissions::ActiveModel {
+                    name: sea_orm::Set("b".into()),
+                    code: sea_orm::Set("c2".into()),
+                    ..Default::default()
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].code, "task:act-1");
+        let err = insert_permissions_bulk(
+            &state_bare().db,
+            vec![sys_permissions::ActiveModel {
+                name: sea_orm::Set("a".into()),
+                code: sea_orm::Set("c1".into()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn list_biz_permissions_reads_the_diff_baseline() {
+        let state = Script::new().q([perm(1), perm(2)]).state();
+        let got = list_biz_permissions(&state.db).await.unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(sql_log(&state.db)[0].contains("NOT LIKE"));
+        let err = list_biz_permissions(&state_bare().db).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn update_for_sync_writes_in_place() {
+        let state = Script::new().q([perm(5)]).state();
+        update_for_sync(&state.db, 5, Some("新名".into()), Some(3))
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("UPDATE \"sys_permissions\""), "{}", log[0]);
+        assert!(log[0].contains("\"group_id\""), "{}", log[0]);
+        let err = update_for_sync(&state_bare().db, 5, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn delete_by_ids_cascade_sweeps_all_four_tables_in_one_transaction() {
+        // The empty set short-circuits without a statement.
+        let state = Script::new().state();
+        delete_by_ids_cascade(&state.db, &[]).await.unwrap();
+        assert!(sql_log(&state.db).is_empty());
+
+        let state = Script::new().exec(1).exec(1).exec(1).exec(1).state();
+        delete_by_ids_cascade(&state.db, &[7, 8]).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 6);
+        assert_eq!(log[0], "BEGIN");
+        assert!(log[1].starts_with("DELETE FROM \"sys_permissions\""), "{}", log[1]);
+        assert!(log[2].starts_with("DELETE FROM \"sys_permission_apis\""), "{}", log[2]);
+        assert!(log[3].starts_with("DELETE FROM \"sys_permission_menus\""), "{}", log[3]);
+        assert!(
+            log[4].starts_with("DELETE FROM \"sys_role_permissions\""),
+            "{}",
+            log[4]
+        );
+        assert_eq!(log[5], "COMMIT");
+
+        // A mid-way failure aborts with Internal.
+        let err = delete_by_ids_cascade(&state_bare().db, &[7]).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

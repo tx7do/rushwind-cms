@@ -53,3 +53,66 @@ pub async fn replace_permission_menus(
         .map_err(db_status)?;
     assign_permission_menus(db, permission_id, menu_ids).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+
+    #[tokio::test]
+    async fn assign_permission_menus_inserts_one_row_per_menu() {
+        let row = || {
+            std::collections::BTreeMap::from([(
+                "id".to_string(),
+                sea_orm::Value::BigInt(Some(1)),
+            )])
+        };
+        let state = Script::new().q([row()]).q([row()]).state();
+        assign_permission_menus(&state.db, 7, &[11, 12]).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_permission_menus\""),
+            "{}",
+            log[0]
+        );
+        assert!(log[0].contains("ON CONFLICT"), "{}", log[0]);
+        // An empty set writes nothing.
+        let state = Script::new().state();
+        assign_permission_menus(&state.db, 7, &[]).await.unwrap();
+        assert!(sql_log(&state.db).is_empty());
+        // The second insert failing surfaces as Internal.
+        let err = assign_permission_menus(&state_bare().db, 7, &[11]).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn replace_permission_menus_clears_then_re_inserts() {
+        let row = || {
+            std::collections::BTreeMap::from([(
+                "id".to_string(),
+                sea_orm::Value::BigInt(Some(1)),
+            )])
+        };
+        let state = Script::new().exec(2).q([row()]).q([row()]).state();
+        replace_permission_menus(&state.db, 7, &[13, 14]).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 3);
+        assert!(
+            log[0].starts_with("DELETE FROM \"sys_permission_menus\""),
+            "{}",
+            log[0]
+        );
+        assert!(
+            log[1].starts_with("INSERT INTO \"sys_permission_menus\""),
+            "{}",
+            log[1]
+        );
+
+        // The clear failing surfaces as Internal.
+        let err = replace_permission_menus(&state_bare().db, 7, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

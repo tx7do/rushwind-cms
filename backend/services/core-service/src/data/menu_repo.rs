@@ -50,3 +50,95 @@ pub async fn menus_enabled_desc(db: &DatabaseConnection) -> StatusResult<Vec<sys
         .await
         .map_err(db_status)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+
+    fn menu(id: i64) -> sys_menus::Model {
+        sys_menus::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            remark: None,
+            status: "ON".into(),
+            tenant_id: Some(0),
+            r#type: Some("MENU".into()),
+            path: Some(format!("/p{id}")),
+            redirect: None,
+            alias: None,
+            name: Some(format!("n{id}")),
+            component: None,
+            meta: None,
+            parent_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn menus_by_id_hits_misses_and_fails() {
+        let state = Script::new().q([menu(1)]).state();
+        let got = menus_by_id(&state.db, 1).await.unwrap();
+        assert_eq!(got.id, 1);
+
+        let state = Script::new().none().state();
+        let err = menus_by_id(&state.db, 9).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "menus not found")
+        );
+        let err = menus_by_id(&state_bare().db, 1).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_and_update_ride_the_returning_queue() {
+        let state = Script::new().q([menu(2)]).state();
+        let got = insert_menus(
+            &state.db,
+            sys_menus::ActiveModel {
+                name: sea_orm::Set(Some("m".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.id, 2);
+        assert!(sql_log(&state.db)[0].starts_with("INSERT INTO \"sys_menus\""));
+        let err = insert_menus(&state_bare().db, Default::default()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let mut ret = menu(3);
+        ret.path = Some("/new".into());
+        let state = Script::new().q([ret]).state();
+        let mut a: sys_menus::ActiveModel = menu(3).into();
+        a.path = sea_orm::Set(Some("/new".into()));
+        let got = update_menus(&state.db, a).await.unwrap();
+        assert_eq!(got.path.as_deref(), Some("/new"));
+        assert!(sql_log(&state.db)[0].starts_with("UPDATE \"sys_menus\""));
+    }
+
+    #[tokio::test]
+    async fn delete_menus_sweeps_one_row() {
+        let state = Script::new().exec(1).state();
+        delete_menus(&state.db, 1).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_menus\""));
+        let err = delete_menus(&state_bare().db, 1).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn menus_enabled_desc_scans_the_enabled_set() {
+        let state = Script::new().q([menu(2), menu(1)]).state();
+        let got = menus_enabled_desc(&state.db).await.unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].id, 2);
+        assert!(sql_log(&state.db)[0].contains("sys_menus"));
+        let err = menus_enabled_desc(&state_bare().db).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

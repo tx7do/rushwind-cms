@@ -266,3 +266,489 @@ impl identityv1::position_service_server::PositionService for PositionService {
         Ok(Response::new(pbjson_types::Empty {}))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use identityv1::delete_position_request::QueryBy as DeleteBy;
+    use identityv1::get_position_request::QueryBy as GetBy;
+    use identityv1::position_service_server::PositionService as _;
+    use identityv1::{
+        CreatePositionRequest, DeletePositionRequest, GetPositionRequest, Position,
+        UpdatePositionRequest,
+    };
+    use proto::proto::pagination::PagingRequest;
+
+    // ── the fixtures ──────────────────────────────────────────────────
+
+    fn position(id: i64) -> sys_positions::Model {
+        sys_positions::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            sort_order: Some(1),
+            remark: None,
+            tenant_id: Some(3),
+            status: "ON".into(),
+            name: format!("position-{id}"),
+            code: format!("pos-{id}"),
+            org_unit_id: 21,
+            reports_to_position_id: Some(0),
+            description: None,
+            job_family: None,
+            job_grade: None,
+            level: None,
+            headcount: 4,
+            is_key_position: false,
+            r#type: "REGULAR".into(),
+            start_at: None,
+            end_at: None,
+        }
+    }
+
+    fn org_unit(id: i64, name: &str) -> sys_org_units::Model {
+        sys_org_units::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            status: "ON".into(),
+            sort_order: None,
+            tenant_id: Some(3),
+            remark: None,
+            description: None,
+            path: Some(format!("/{id}/")),
+            name: name.into(),
+            code: None,
+            leader_id: None,
+            r#type: "DEPARTMENT".into(),
+            business_scopes: None,
+            external_id: None,
+            is_legal_entity: None,
+            registration_number: None,
+            tax_id: None,
+            legal_entity_org_id: None,
+            address: None,
+            phone: None,
+            email: None,
+            timezone: None,
+            country: None,
+            latitude: None,
+            longitude: None,
+            start_at: None,
+            end_at: None,
+            contact_user_id: None,
+            permission_tags: None,
+            parent_id: None,
+        }
+    }
+
+    fn svc_of(state: &Arc<AppState>) -> PositionService {
+        PositionService {
+            state: Arc::clone(state),
+        }
+    }
+
+    /// The statements executed so far as (sql, bound values), in order —
+    /// drains the log.
+    fn statements(db: &sea_orm::DatabaseConnection) -> Vec<(String, Vec<sea_orm::Value>)> {
+        db.clone()
+            .into_transaction_log()
+            .iter()
+            .flat_map(|t| t.statements())
+            .map(|s| {
+                (
+                    s.sql.to_string(),
+                    s.values.clone().map(|v| v.0).unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    fn has_string(values: &[sea_orm::Value], pred: impl Fn(&str) -> bool) -> bool {
+        values.iter().any(|v| match v {
+            sea_orm::Value::String(Some(s)) => pred(s),
+            _ => false,
+        })
+    }
+
+    fn ts() -> pbjson_types::Timestamp {
+        pbjson_types::Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 0,
+        }
+    }
+
+    // ── the mappers ───────────────────────────────────────────────────
+
+    #[test]
+    fn position_proto_maps_the_row_with_the_fixed_discriminants() {
+        let p = position_proto(position(4));
+        assert_eq!(p.id, Some(4));
+        assert_eq!(p.name.as_deref(), Some("position-4"));
+        assert_eq!(p.code.as_deref(), Some("pos-4"));
+        // headcount is a plain i64 column read as the proto's uint32.
+        assert_eq!(p.headcount, Some(4));
+        assert_eq!(p.sort_order, Some(1));
+        assert_eq!(p.status, Some(1));
+        assert_eq!(p.is_key_position, Some(false));
+        assert_eq!(p.tenant_id, Some(3));
+        assert!(p.created_at.is_none());
+    }
+
+    // ── list / count / get ────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn list_maps_the_rows_without_an_org_unit_lookup() {
+        // The mapper leaves org_unit_id unset, so a list never looks the
+        // org units up — only the count and the page run.
+        let state = Script::new().q([count_row(1)]).q([position(4)]).state();
+        let resp = svc_of(&state)
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        assert_eq!(resp.items[0].id, Some(4));
+        assert_eq!(sql_log(&state.db).len(), 2);
+
+        // The page failing answers Internal.
+        let err = svc_of(&Script::new().q([count_row(1)]).q_err(db_err()).state())
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn count_reads_the_aggregate() {
+        let svc = svc_of(&Script::new().q([count_row(3)]).state());
+        let resp = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.count, 3);
+        let err = svc_of(&Script::new().q_err(db_err()).state())
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_requires_the_id_discriminator() {
+        let req = |q: Option<GetBy>| {
+            Request::new(GetPositionRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let state = Script::new().q([position(4)]).state();
+        let got = svc_of(&state)
+            .get(req(Some(GetBy::Id(4))))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(4));
+        assert_eq!(got.org_unit_name, None, "no org unit id: no lookup");
+        assert_eq!(sql_log(&state.db).len(), 1);
+
+        // The org-name binder reads the org unit behind the id.
+        let state = Script::new().q([org_unit(21, "研发部")]).state();
+        let mut items = vec![Position {
+            org_unit_id: Some(21),
+            ..Default::default()
+        }];
+        bind_org_unit_names(&state, &mut items).await;
+        assert_eq!(items[0].org_unit_name.as_deref(), Some("研发部"));
+        assert!(sql_log(&state.db)[0].contains("\"sys_org_units\""));
+        // A failing lookup is best-effort.
+        let bare = state_bare();
+        let mut items = vec![Position {
+            org_unit_id: Some(21),
+            ..Default::default()
+        }];
+        bind_org_unit_names(&bare, &mut items).await;
+        assert_eq!(items[0].org_unit_name, None);
+
+        let err = svc_of(&state_bare()).get(req(None)).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        let err = svc_of(&Script::new().none().state())
+            .get(req(Some(GetBy::Id(4))))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "positions not found")
+        );
+        let err = svc_of(&state_bare())
+            .get(req(Some(GetBy::Id(4))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── create ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn create_inserts_the_position_with_its_enum_names() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create(Request::new(CreatePositionRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        let state = Script::new().q([position(4)]).state();
+        svc_of(&state)
+            .create(Request::new(CreatePositionRequest {
+                data: Some(Position {
+                    id: Some(4),
+                    name: Some("工程师".into()),
+                    code: Some("eng".into()),
+                    org_unit_id: Some(21),
+                    reports_to_position_id: Some(9),
+                    status: Some(1),
+                    r#type: Some(2),
+                    is_key_position: Some(true),
+                    start_at: Some(ts()),
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap();
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 1);
+        assert!(
+            stmts[0].0.starts_with("INSERT INTO \"sys_positions\""),
+            "{}",
+            stmts[0].0
+        );
+        // The enum ordinals store as their names; the explicit id and the
+        // reports-to id ride through.
+        assert!(
+            has_string(&stmts[0].1, |s| s == "ON") && has_string(&stmts[0].1, |s| s == "MANAGER"),
+            "{:?}",
+            stmts[0].1
+        );
+        assert!(
+            stmts[0]
+                .1
+                .iter()
+                .any(|v| matches!(v, sea_orm::Value::BigInt(Some(4)))),
+            "{:?}",
+            stmts[0].1
+        );
+
+        // Unknown enum ordinals leave the columns unset; the missing
+        // reports-to id falls back to 0.
+        let state = Script::new().q([position(4)]).state();
+        svc_of(&state)
+            .create(Request::new(CreatePositionRequest {
+                data: Some(Position {
+                    name: Some("x".into()),
+                    status: Some(99),
+                    r#type: Some(-1),
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap();
+        let stmts = statements(&state.db);
+        assert!(
+            !has_string(&stmts[0].1, |s| s == "ON") && !has_string(&stmts[0].1, |s| s == "REGULAR"),
+            "{:?}",
+            stmts[0].1
+        );
+        // A failing insert surfaces as Internal.
+        let err = svc
+            .create(Request::new(CreatePositionRequest {
+                data: Some(Position::default()),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── update ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn update_rewrites_the_present_columns_or_creates_on_allow_missing() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .update(Request::new(UpdatePositionRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        // allow_missing on an absent row routes to the create face.
+        let state = Script::new().none().q([position(9)]).state();
+        svc_of(&state)
+            .update(Request::new(UpdatePositionRequest {
+                id: 9,
+                allow_missing: Some(true),
+                data: Some(Position {
+                    name: Some("新岗位".into()),
+                    updated_by: Some(42),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 2);
+        assert!(stmts[0].0.contains("\"sys_positions\""), "{}", stmts[0].0);
+        assert!(
+            stmts[1].0.starts_with("INSERT INTO \"sys_positions\""),
+            "{}",
+            stmts[1].0
+        );
+        // created_by takes updated_by's place on the create face.
+        assert!(
+            stmts[1]
+                .1
+                .iter()
+                .any(|v| matches!(v, sea_orm::Value::BigInt(Some(42)))),
+            "{:?}",
+            stmts[1].1
+        );
+
+        // allow_missing on an existing row is the ordinary update; every
+        // present column rides one UPDATE.
+        let full = Position {
+            name: Some("新岗位".into()),
+            code: Some("np".into()),
+            org_unit_id: Some(22),
+            reports_to_position_id: Some(5),
+            sort_order: Some(7),
+            status: Some(0),
+            r#type: Some(1),
+            job_family: Some("jf".into()),
+            job_grade: Some("g1".into()),
+            level: Some(3),
+            is_key_position: Some(true),
+            description: Some("d".into()),
+            remark: Some("r".into()),
+            start_at: Some(ts()),
+            end_at: Some(ts()),
+            ..Default::default()
+        };
+        let state = Script::new().q([position(9)]).exec(1).state();
+        svc_of(&state)
+            .update(Request::new(UpdatePositionRequest {
+                id: 9,
+                allow_missing: Some(true),
+                data: Some(full),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let stmts = statements(&state.db);
+        assert_eq!(stmts.len(), 2);
+        assert!(
+            stmts[1].0.starts_with("UPDATE \"sys_positions\""),
+            "{}",
+            stmts[1].0
+        );
+        for column in [
+            "\"name\" = ",
+            "\"code\" = ",
+            "\"org_unit_id\" = ",
+            "\"reports_to_position_id\" = ",
+            "\"sort_order\" = ",
+            "\"status\" = ",
+            "\"type\" = ",
+            "\"job_family\" = ",
+            "\"job_grade\" = ",
+            "\"level\" = ",
+            "\"is_key_position\" = ",
+            "\"description\" = ",
+            "\"remark\" = ",
+            "\"start_at\" = ",
+            "\"end_at\" = ",
+            "\"updated_at\" = ",
+        ] {
+            assert!(
+                stmts[1].0.contains(column),
+                "{column:?} missing from {}",
+                stmts[1].0
+            );
+        }
+        assert!(
+            has_string(&stmts[1].1, |s| s == "OFF") && has_string(&stmts[1].1, |s| s == "LEADER"),
+            "{:?}",
+            stmts[1].1
+        );
+
+        // Without allow_missing the row is never probed.
+        let state = Script::new().exec(1).state();
+        svc_of(&state)
+            .update(Request::new(UpdatePositionRequest {
+                id: 9,
+                data: Some(Position {
+                    name: Some("x".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 1);
+        // A failing write surfaces as Internal.
+        let err = svc
+            .update(Request::new(UpdatePositionRequest {
+                id: 9,
+                data: Some(Position::default()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    // ── delete ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn delete_requires_the_id_discriminator() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .delete(Request::new(DeletePositionRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        let state = Script::new().exec(1).state();
+        svc_of(&state)
+            .delete(Request::new(DeletePositionRequest {
+                query_by: Some(DeleteBy::Id(4)),
+            }))
+            .await
+            .unwrap();
+        assert!(
+            sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_positions\""),
+            "the delete is a plain exec"
+        );
+        let err = svc
+            .delete(Request::new(DeletePositionRequest {
+                query_by: Some(DeleteBy::Id(4)),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

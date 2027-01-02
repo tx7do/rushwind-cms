@@ -308,3 +308,329 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use commentv1::comment_service_server::CommentService as _;
+    use commentv1::delete_comment_request::QueryBy;
+    use commentv1::{CreateCommentRequest, DeleteCommentRequest, GetCommentRequest, UpdateCommentRequest};
+    use proto::proto::pagination::PagingRequest;
+    use store::entities::site_settings;
+
+    fn svc_of(state: &Arc<AppState>) -> CommentService {
+        CommentService {
+            state: Arc::clone(state),
+        }
+    }
+
+    fn comment_row(id: i64) -> comments::Model {
+        comments::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(0),
+            content_type: Some("POST".into()),
+            object_id: Some(5),
+            content: Some("hello".into()),
+            author_id: None,
+            author_name: Some("guest".into()),
+            author_email: None,
+            author_url: None,
+            author_type: Some("GUEST".into()),
+            status: Some("PENDING".into()),
+            ip_address: None,
+            location: None,
+            user_agent: None,
+            detected_language: None,
+            is_spam: Some(false),
+            is_sticky: Some(false),
+            reply_to_id: None,
+            parent_id: None,
+        }
+    }
+
+    /// A site-settings row carrying one switch value.
+    fn setting(value: &str) -> site_settings::Model {
+        site_settings::Model {
+            id: 0,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: None,
+            site_id: None,
+            locale: None,
+            group: None,
+            key: Some("enable_comments".into()),
+            value: Some(value.into()),
+            r#type: None,
+            label: None,
+            description: None,
+            placeholder: None,
+            options: None,
+            is_required: None,
+            validation_regex: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn bool_setting_only_turns_off_explicitly() {
+        // An explicit false is the only off (case-insensitive).
+        assert!(
+            !bool_setting(
+                &Script::new().q([setting("false")]).state().db,
+                "enable_comments"
+            )
+            .await
+        );
+        assert!(
+            bool_setting(
+                &Script::new().q([setting("TRUE")]).state().db,
+                "enable_comments"
+            )
+            .await
+        );
+        // A foreign value turns the feature off; a NULL, a missing row,
+        // and an unreadable store keep it on.
+        assert!(
+            !bool_setting(
+                &Script::new().q([setting("nope")]).state().db,
+                "enable_comments"
+            )
+            .await
+        );
+        let mut null_value = setting("x");
+        null_value.value = None;
+        assert!(
+            bool_setting(&Script::new().q([null_value]).state().db, "enable_comments")
+                .await
+        );
+        assert!(bool_setting(&Script::new().none().state().db, "enable_comments").await);
+        assert!(bool_setting(&Script::new().q_err(db_err()).state().db, "enable_comments").await);
+    }
+
+    #[tokio::test]
+    async fn list_and_count_read_the_page_and_the_aggregate() {
+        let state = Script::new().q([count_row(1)]).q([comment_row(2)]).state();
+        let svc = svc_of(&state);
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        let item = &resp.items[0];
+        assert_eq!(item.id, Some(2));
+        assert_eq!(item.content_type, Some(1)); // POST
+        assert_eq!(item.author_type, Some(2)); // GUEST
+        assert_eq!(item.status, Some(1)); // PENDING
+        assert_eq!(item.content.as_deref(), Some("hello"));
+
+        let svc = svc_of(&Script::new().q([count_row(7)]).state());
+        let resp = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.count, 7);
+        // The page query failing answers Internal.
+        let svc = svc_of(&Script::new().q_err(db_err()).state());
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        let svc = svc_of(&Script::new().q_err(db_err()).state());
+        let err = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_resolves_the_row_or_not_found() {
+        let got = svc_of(&Script::new().q([comment_row(2)]).state())
+            .get(Request::new(GetCommentRequest {
+                id: 2,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(2));
+        let err = svc_of(&Script::new().none().state())
+            .get(Request::new(GetCommentRequest {
+                id: 2,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "comments not found")
+        );
+    }
+
+    #[tokio::test]
+    async fn create_gates_the_switches_then_writes() {
+        let data = |author_type: Option<i32>| {
+            Request::new(CreateCommentRequest {
+                data: Some(commentv1::Comment {
+                    content: Some("hello".into()),
+                    object_id: Some(5),
+                    content_type: Some(commentv1::comment::ContentType::Post as i32),
+                    author_type,
+                    ..Default::default()
+                }),
+            })
+        };
+        // The guard.
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .create(Request::new(CreateCommentRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+        // Comments closed for everyone.
+        let svc = svc_of(&Script::new().q([setting("false")]).state());
+        let err = svc
+            .create(data(Some(commentv1::comment::AuthorType::User as i32)))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::PermissionDenied, "comments are disabled")
+        );
+        // Guests barred specifically.
+        let svc = svc_of(
+            &Script::new()
+                .q([setting("true")])
+                .q([setting("false")])
+                .state(),
+        );
+        let err = svc
+            .create(data(Some(commentv1::comment::AuthorType::Guest as i32)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "guest comments are disabled");
+
+        // The guest path passing both switches stamps the defaults (a
+        // missing status lands PENDING).
+        let state = Script::new()
+            .q([setting("true")])
+            .q([setting("true")])
+            .q([comment_row(9)])
+            .state();
+        let svc = svc_of(&state);
+        let created = svc
+            .create(data(Some(commentv1::comment::AuthorType::Guest as i32)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(created.id, Some(9));
+        assert_eq!(created.status, Some(1)); // PENDING
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 3);
+        assert!(log[0].contains("\"site_settings\""), "{}", log[0]);
+        assert!(log[1].contains("\"site_settings\""), "{}", log[1]);
+        assert!(log[2].starts_with("INSERT INTO \"comments\""), "{}", log[2]);
+
+        // A non-guest author skips the guest switch entirely.
+        let state = Script::new().q([setting("true")]).q([comment_row(9)]).state();
+        svc_of(&state)
+            .create(data(None))
+            .await
+            .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 2);
+        // A failing insert surfaces as Internal.
+        let svc = svc_of(&Script::new().q([setting("true")]).state());
+        let err = svc
+            .create(data(None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn update_patches_content_and_sticky() {
+        let state = Script::new().q([comment_row(2)]).q([comment_row(2)]).state();
+        let svc = svc_of(&state);
+        let updated = svc
+            .update(Request::new(UpdateCommentRequest {
+                id: 2,
+                data: Some(commentv1::Comment {
+                    content: Some("edited".into()),
+                    is_sticky: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(updated.content.as_deref(), Some("hello")); // the RETURNING row
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains(r#""comments"."id" = $1"#), "{}", log[0]);
+        assert!(log[1].starts_with("UPDATE \"comments\""), "{}", log[1]);
+
+        // No data: still the timestamp-only write.
+        let state = Script::new().q([comment_row(2)]).q([comment_row(2)]).state();
+        svc_of(&state)
+            .update(Request::new(UpdateCommentRequest {
+                id: 2,
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 2);
+        // A missing row is not found.
+        let svc = svc_of(&Script::new().none().state());
+        let err = svc
+            .update(Request::new(UpdateCommentRequest {
+                id: 2,
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn delete_requires_the_id_discriminator() {
+        let svc = svc_of(&state_bare());
+        let err = svc
+            .delete(Request::new(DeleteCommentRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+
+        let state = Script::new().exec(1).state();
+        let svc = svc_of(&state);
+        svc.delete(Request::new(DeleteCommentRequest {
+            query_by: Some(QueryBy::Id(2)),
+        }))
+        .await
+        .unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"comments\""));
+        // The statement failing surfaces as Internal.
+        let err = svc_of(&state_bare())
+            .delete(Request::new(DeleteCommentRequest {
+                query_by: Some(QueryBy::Id(2)),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

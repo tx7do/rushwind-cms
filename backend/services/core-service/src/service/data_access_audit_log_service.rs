@@ -161,3 +161,176 @@ mod tests {
         assert_eq!(sensitive_level_num(None), None);
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use auditv1::data_access_audit_log_service_server::DataAccessAuditLogService as _;
+    use auditv1::get_data_access_audit_log_request::QueryBy;
+    use auditv1::{
+        CreateDataAccessAuditLogRequest, DataAccessAuditLog, GetDataAccessAuditLogRequest,
+    };
+    use proto::proto::pagination::PagingRequest;
+    use std::sync::Arc;
+
+    fn dal_row(id: i64) -> store::entities::sys_data_access_audit_logs::Model {
+        store::entities::sys_data_access_audit_logs::Model {
+            id,
+            created_at: None,
+            tenant_id: Some(0),
+            user_id: Some(7),
+            username: Some("admin".into()),
+            ip_address: Some("127.0.0.1".into()),
+            geo_location: None,
+            device_info: None,
+            request_id: Some("req-1".into()),
+            trace_id: None,
+            data_source: Some("postgres".into()),
+            table_name: Some("posts".into()),
+            data_id: Some("3".into()),
+            access_type: Some("SELECT".into()),
+            sql_digest: None,
+            sql_text: None,
+            affected_rows: Some(3),
+            latency_ms: Some(9),
+            success: Some(true),
+            sensitive_level: Some("SECRET".into()),
+            data_masked: Some(false),
+            masking_rules: None,
+            business_purpose: None,
+            data_category: None,
+            db_user: None,
+            log_hash: None,
+            signature: None,
+        }
+    }
+
+    #[test]
+    fn data_access_audit_proto_maps_the_varchar_names_back_to_ordinals() {
+        let got = data_access_audit_proto(dal_row(1));
+        assert_eq!(got.id, Some(1));
+        assert_eq!(got.access_type, Some(1));
+        assert_eq!(got.sensitive_level, Some(4));
+        assert_eq!(got.affected_rows, Some(3));
+        assert_eq!(got.latency_ms, Some(9));
+        assert_eq!(got.success, Some(true));
+        assert_eq!(got.table_name.as_deref(), Some("posts"));
+
+        // Foreign varchars read as absent.
+        let mut junk = dal_row(2);
+        junk.access_type = Some("read".into());
+        junk.sensitive_level = Some("top_secret".into());
+        let got = data_access_audit_proto(junk);
+        assert_eq!(got.access_type, None);
+        assert_eq!(got.sensitive_level, None);
+    }
+
+    #[tokio::test]
+    async fn insert_data_access_audit_stamps_and_writes_the_row() {
+        let state = Script::new().q([dal_row(1)]).state();
+        insert_data_access_audit(
+            &state.db,
+            DataAccessAuditLog {
+                access_type: Some(2),
+                sensitive_level: Some(1),
+                affected_rows: Some(5),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_data_access_audit_logs\""),
+            "{}",
+            log[0]
+        );
+        // The write failing surfaces as Internal.
+        let bare = state_bare();
+        let err = insert_data_access_audit(&bare.db, DataAccessAuditLog::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn list_maps_the_paged_rows_and_their_total() {
+        let state = Script::new().q([count_row(1)]).q([dal_row(1)]).state();
+        let svc = DataAccessAuditLogService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        assert_eq!(resp.items[0].id, Some(1));
+        assert_eq!(resp.items[0].data_source.as_deref(), Some("postgres"));
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("COUNT(*)"), "{}", log[0]);
+        // The page query failing answers Internal.
+        let svc = DataAccessAuditLogService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_resolves_only_by_id() {
+        let req = |q: Option<QueryBy>| {
+            Request::new(GetDataAccessAuditLogRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let svc = DataAccessAuditLogService {
+            state: Script::new().q([dal_row(2)]).state(),
+        };
+        let got = svc.get(req(Some(QueryBy::Id(2)))).await.unwrap().into_inner();
+        assert_eq!(got.id, Some(2));
+
+        let svc = DataAccessAuditLogService { state: state_bare() };
+        let err = svc.get(req(None)).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        let svc = DataAccessAuditLogService {
+            state: Script::new().none().state(),
+        };
+        let err = svc.get(req(Some(QueryBy::Id(9)))).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn create_requires_the_data_and_writes() {
+        let svc = DataAccessAuditLogService { state: state_bare() };
+        let err = svc
+            .create(Request::new(CreateDataAccessAuditLogRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        let state = Script::new().q([dal_row(3)]).state();
+        let svc = DataAccessAuditLogService {
+            state: Arc::clone(&state),
+        };
+        svc.create(Request::new(CreateDataAccessAuditLogRequest {
+            data: Some(DataAccessAuditLog {
+                table_name: Some("users".into()),
+                ..Default::default()
+            }),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(sql_log(&state.db).len(), 1);
+    }
+}

@@ -39,3 +39,112 @@ pub async fn delete_positions(db: &DatabaseConnection, id: i64) -> StatusResult<
         .map_err(db_status)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+    use sea_orm::Set;
+
+    fn position(id: i64) -> sys_positions::Model {
+        sys_positions::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            sort_order: None,
+            remark: None,
+            tenant_id: Some(3),
+            status: "ON".into(),
+            name: format!("position-{id}"),
+            code: format!("pos-{id}"),
+            org_unit_id: 21,
+            reports_to_position_id: None,
+            description: None,
+            job_family: None,
+            job_grade: None,
+            level: None,
+            headcount: 0,
+            is_key_position: false,
+            r#type: "REGULAR".into(),
+            start_at: None,
+            end_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn positions_by_id_answers_the_row_or_the_labelled_not_found() {
+        let state = Script::new().q([position(4)]).state();
+        let got = positions_by_id(&state.db, 4).await.unwrap();
+        assert_eq!((got.id, got.code.as_str()), (4, "pos-4"));
+        assert!(sql_log(&state.db)[0].contains(r#""sys_positions"."id" = $1"#));
+        let state = Script::new().none().state();
+        let err = positions_by_id(&state.db, 4).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "positions not found")
+        );
+        let err = positions_by_id(&state_bare().db, 4).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_update_and_delete_speak_the_expected_statements() {
+        let fresh = sys_positions::ActiveModel {
+            name: Set("工程师".into()),
+            code: Set("eng".into()),
+            org_unit_id: Set(21),
+            headcount: Set(0),
+            is_key_position: Set(false),
+            status: Set("ON".into()),
+            r#type: Set("REGULAR".into()),
+            ..Default::default()
+        };
+        let state = Script::new().q([position(4)]).state();
+        let inserted = insert_positions(&state.db, fresh.clone()).await.unwrap();
+        assert_eq!(inserted.id, 4);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_positions\""),
+            "{}",
+            log[0]
+        );
+        let err = insert_positions(&state_bare().db, fresh).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let state = Script::new().q([position(4)]).state();
+        let updated = update_positions(
+            &state.db,
+            sys_positions::ActiveModel {
+                name: Set("资深工程师".into()),
+                ..position(4).into()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.id, 4);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("UPDATE \"sys_positions\""), "{}", log[0]);
+        let err = update_positions(
+            &state_bare().db,
+            sys_positions::ActiveModel {
+                name: Set("资深工程师".into()),
+                ..position(4).into()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let state = Script::new().exec(1).state();
+        delete_positions(&state.db, 4).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_positions\""));
+        let err = delete_positions(&state_bare().db, 4).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

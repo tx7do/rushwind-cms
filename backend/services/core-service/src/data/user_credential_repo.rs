@@ -589,3 +589,663 @@ mod tests {
         assert!(!in_mask(Some(&mask(&[])), "status"));
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::state::AppState;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use proto::proto::authentication::service::v1::user_credential::{
+        CredentialType, IdentityType, Status as CredentialStatus,
+    };
+
+    /// A verbatim (API_KEY) credential row — the paths without bcrypt.
+    fn api_key_row() -> entity::Model {
+        entity::Model {
+            id: 9,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            tenant_id: Some(3),
+            user_id: Some(42),
+            identity_type: Some("USERNAME".into()),
+            identifier: Some("alice".into()),
+            credential_type: Some("API_KEY".into()),
+            credential: Some("k-123".into()),
+            is_primary: Some(true),
+            status: Some("ENABLED".into()),
+            extra_info: None,
+            provider: None,
+            provider_account_id: None,
+            activate_token_hash: None,
+            activate_token_expires_at: None,
+            activate_token_used_at: None,
+            reset_token_hash: None,
+            reset_token_expires_at: None,
+            reset_token_used_at: None,
+        }
+    }
+
+    /// A PASSWORD_HASH row carrying the given stored hash.
+    fn hashed_row(hash: String) -> entity::Model {
+        entity::Model {
+            credential_type: Some("PASSWORD_HASH".into()),
+            credential: Some(hash),
+            ..api_key_row()
+        }
+    }
+
+    fn mask_of(paths: &[&str]) -> pbjson_types::FieldMask {
+        pbjson_types::FieldMask {
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+        }
+    }
+
+    fn data() -> authv1::UserCredential {
+        authv1::UserCredential {
+            identity_type: Some(IdentityType::Username as i32),
+            identifier: Some("alice".into()),
+            credential_type: Some(CredentialType::ApiKey as i32),
+            credential: Some("k-123".into()),
+            is_primary: Some(true),
+            status: Some(CredentialStatus::Enabled as i32),
+            extra_info: Some(r#"{"k":"v"}"#.into()),
+            provider: Some("local".into()),
+            provider_account_id: Some("acc-1".into()),
+            ..Default::default()
+        }
+    }
+
+    /// The bound parameters of every statement so far, in order (drains
+    /// the log) — the written values the SQL text only shows as `$n`.
+    fn bound_values(db: &DatabaseConnection) -> Vec<Vec<sea_orm::Value>> {
+        db.clone()
+            .into_transaction_log()
+            .iter()
+            .flat_map(|t| t.statements())
+            .map(|s| s.values.clone().map(|v| v.0).unwrap_or_default())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn list_pages_the_rows() {
+        let state = Script::new()
+            .q([count_row(2)])
+            .q([api_key_row(), api_key_row()])
+            .state();
+        let (rows, total) = list(&state.db, &PagingRequest::default()).await.unwrap();
+        assert_eq!((rows.len(), total), (2, 2));
+        assert_eq!(sql_log(&state.db).len(), 2, "count then page");
+        let state = Script::new().q_err(db_err()).state();
+        let err = list(&state.db, &PagingRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn by_id_and_by_identifier_answer_hit_miss_and_failure() {
+        let state = Script::new().q([api_key_row()]).state();
+        assert_eq!(by_id(&state.db, 9).await.unwrap().id, 9);
+        let state = Script::new().none().state();
+        let err = by_id(&state.db, 9).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "user credential not found")
+        );
+        let err = by_id(&state_bare().db, 9).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        // A positive tenant scopes the identifier lookup onto the tenant column.
+        let state = Script::new().q([api_key_row()]).state();
+        let got = by_identifier(&state.db, "USERNAME", "alice", Some(3))
+            .await
+            .unwrap();
+        assert_eq!(got.id, 9);
+        let log = sql_log(&state.db);
+        assert!(log[0].contains(r#""identity_type" = $1"#), "{}", log[0]);
+        assert!(log[0].contains(r#""identifier" = "#), "{}", log[0]);
+        assert!(log[0].contains(r#""tenant_id" = "#), "{}", log[0]);
+        // The platform scope (absent, zero or negative) leaves the column out.
+        for tenant in [None, Some(0), Some(-3)] {
+            let state = Script::new().q([api_key_row()]).state();
+            by_identifier(&state.db, "USERNAME", "alice", tenant)
+                .await
+                .unwrap();
+            let log = sql_log(&state.db);
+            let where_clause = log[0].split("WHERE").nth(1).unwrap_or("");
+            assert!(!where_clause.contains("\"tenant_id\""), "{}", log[0]);
+        }
+        let state = Script::new().none().state();
+        let err = by_identifier(&state.db, "USERNAME", "alice", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "user credential not found");
+        let err = by_identifier(&state_bare().db, "USERNAME", "alice", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_hashes_the_password_family_and_stores_the_rest_verbatim() {
+        // A verbatim credential rides through untouched.
+        let state = Script::new().q([api_key_row()]).state();
+        let inserted = insert(&state.db, data()).await.unwrap();
+        assert_eq!(inserted.id, 9);
+        let log = sql_log(&state.db);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_user_credentials\""),
+            "{}",
+            log[0]
+        );
+
+        // A PASSWORD_HASH credential is bcrypt-hashed up front: the bound
+        // value is the hash, never the plaintext.
+        let state = Script::new().q([hashed_row(String::new())]).state();
+        insert(
+            &state.db,
+            authv1::UserCredential {
+                credential_type: Some(CredentialType::PasswordHash as i32),
+                credential: Some("s3cret".into()),
+                ..data()
+            },
+        )
+        .await
+        .unwrap();
+        let bound = bound_values(&state.db).pop().unwrap();
+        assert!(
+            bound
+                .iter()
+                .any(|v| matches!(v, sea_orm::Value::String(Some(h)) if h.starts_with("$2"))),
+            "{bound:?}"
+        );
+        assert!(
+            !bound
+                .iter()
+                .any(|v| matches!(v, sea_orm::Value::String(Some(h)) if h == "s3cret")),
+            "{bound:?}"
+        );
+
+        // A row without a credential inserts the absent column.
+        let state = Script::new()
+            .q([entity::Model {
+                credential: None,
+                ..api_key_row()
+            }])
+            .state();
+        insert(
+            &state.db,
+            authv1::UserCredential {
+                credential: None,
+                ..data()
+            },
+        )
+        .await
+        .unwrap();
+
+        // A failing insert surfaces as Internal.
+        let err = insert(&state_bare().db, data()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn update_requires_the_data_and_follows_the_allow_missing_switch() {
+        let err = update(&state_bare().db, authv1::UpdateUserCredentialRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "invalid request")
+        );
+
+        let req = |allow_missing: Option<bool>| authv1::UpdateUserCredentialRequest {
+            id: 9,
+            allow_missing,
+            data: Some(data()),
+            ..Default::default()
+        };
+        // Absent without the switch: not found.
+        let state = Script::new().none().none().state();
+        let err = update(&state.db, req(None)).await.unwrap_err();
+        assert_eq!(err.message(), "user credential not found");
+        // Absent with the switch: the row is inserted instead.
+        let state = Script::new().none().q([api_key_row()]).state();
+        update(&state.db, req(Some(true))).await.unwrap();
+        let log = sql_log(&state.db);
+        assert!(
+            log[1].starts_with("INSERT INTO \"sys_user_credentials\""),
+            "{}",
+            log[1]
+        );
+        // Present with the switch: the ordinary update (probe, read, write).
+        let state = Script::new()
+            .q([api_key_row()])
+            .q([api_key_row()])
+            .q([api_key_row()])
+            .state();
+        update(&state.db, req(Some(true))).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 3);
+        assert!(
+            log[2].starts_with("UPDATE \"sys_user_credentials\""),
+            "{}",
+            log[2]
+        );
+        // The write failing surfaces as Internal.
+        let state = Script::new().q([api_key_row()]).q([api_key_row()]).state();
+        let err = update(&state.db, req(None)).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn update_mask_selects_the_applied_columns() {
+        let req = |paths: &[&str]| authv1::UpdateUserCredentialRequest {
+            id: 9,
+            update_mask: Some(mask_of(paths)),
+            data: Some(authv1::UserCredential {
+                identity_type: Some(IdentityType::Email as i32),
+                identifier: Some("bob".into()),
+                status: Some(CredentialStatus::Disabled as i32),
+                credential: Some("k-999".into()),
+                provider: Some("local".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let set_clause = |state: &AppState| {
+            let log = sql_log(&state.db);
+            assert_eq!(log.len(), 3, "probe, read, write");
+            log[2].clone()
+        };
+        // Only the declared columns ride — the camel and snake spellings both.
+        let state = Script::new()
+            .q([api_key_row()])
+            .q([api_key_row()])
+            .q([api_key_row()])
+            .state();
+        update(
+            &state.db,
+            req(&["identifier", "status", "identityType", "extraInfo"]),
+        )
+        .await
+        .unwrap();
+        let set = set_clause(&state);
+        for column in [
+            "\"identifier\" = ",
+            "\"status\" = ",
+            "\"identity_type\" = ",
+            "\"extra_info\" = ",
+        ] {
+            assert!(set.contains(column), "{column:?} missing from {set}");
+        }
+        for column in [
+            "\"credential\" = ",
+            "\"provider\" = ",
+            "\"credential_type\" = ",
+        ] {
+            assert!(!set.contains(column), "{column:?} unexpected in {set}");
+        }
+        // The credential column rides when its mask path is declared.
+        let state = Script::new()
+            .q([api_key_row()])
+            .q([api_key_row()])
+            .q([api_key_row()])
+            .state();
+        update(&state.db, req(&["credential", "providerAccountId"]))
+            .await
+            .unwrap();
+        let set = set_clause(&state);
+        assert!(set.contains("\"credential\" = "), "{set}");
+        // provider_account_id is declared but the payload leaves it unset: no write.
+        assert!(!set.contains("\"provider_account_id\" = "), "{set}");
+        // An explicitly empty mask writes the timestamp alone.
+        let state = Script::new()
+            .q([api_key_row()])
+            .q([api_key_row()])
+            .q([api_key_row()])
+            .state();
+        update(&state.db, req(&[])).await.unwrap();
+        let set = set_clause(&state);
+        assert!(set.contains("\"updated_at\" = "), "{set}");
+        assert!(!set.contains("\"identifier\" = "), "{set}");
+    }
+
+    #[tokio::test]
+    async fn delete_counts_the_affected_rows() {
+        let state = Script::new().exec(1).state();
+        delete(&state.db, 9).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_user_credentials\""));
+        // Zero affected rows is the labelled not-found.
+        let state = Script::new().exec(0).state();
+        let err = delete(&state.db, 9).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "user credential not found")
+        );
+        let err = delete(&state_bare().db, 9).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn find_user_credential_gates_on_the_enabled_credential_row() {
+        // The wire form is base64(AES): the reference vector carries
+        // "admin", which matches the verbatim row after the unwrap.
+        let state = Script::new()
+            .q([entity::Model {
+                credential: Some("admin".into()),
+                ..api_key_row()
+            }])
+            .state();
+        let uid = find_user_credential(
+            &state.db,
+            3,
+            "USERNAME",
+            "alice",
+            "h1EAUNtwVm48wiz7iW1sjw==",
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(uid, 42);
+        assert!(
+            sql_log(&state.db)[0]
+                .split("WHERE")
+                .nth(1)
+                .unwrap_or("")
+                .contains(r#""tenant_id" = "#),
+            "the check always runs inside a tenant scope"
+        );
+        // A malformed wire form is refused before any lookup.
+        let state = Script::new().state();
+        let err = find_user_credential(&state.db, 0, "USERNAME", "alice", "not-base64!!", true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "invalid credential format")
+        );
+        assert!(sql_log(&state.db).is_empty());
+
+        // A miss, a disabled row, a credential-less row and a user-less
+        // row all answer the same not-found.
+        async fn find(state: &AppState, presented: &str) -> Result<i64, Status> {
+            find_user_credential(&state.db, 0, "USERNAME", "alice", presented, false).await
+        }
+        async fn miss(state: &AppState) {
+            let err = find(state, "k-123").await.unwrap_err();
+            assert_eq!(
+                (err.code(), err.message()),
+                (tonic::Code::NotFound, "user not found")
+            );
+        }
+        miss(&Script::new().none().state()).await;
+        miss(
+            &Script::new()
+                .q([entity::Model {
+                    status: Some("DISABLED".into()),
+                    ..api_key_row()
+                }])
+                .state(),
+        )
+        .await;
+        miss(
+            &Script::new()
+                .q([entity::Model {
+                    credential: None,
+                    ..api_key_row()
+                }])
+                .state(),
+        )
+        .await;
+        miss(
+            &Script::new()
+                .q([entity::Model {
+                    credential_type: None,
+                    ..api_key_row()
+                }])
+                .state(),
+        )
+        .await;
+        miss(
+            &Script::new()
+                .q([entity::Model {
+                    user_id: None,
+                    ..api_key_row()
+                }])
+                .state(),
+        )
+        .await;
+
+        // A wrong presentation is the bad-request answer; an empty one
+        // never matches either.
+        let err = find(&Script::new().q([api_key_row()]).state(), "k-124")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "incorrect password")
+        );
+        let err = find(&Script::new().q([api_key_row()]).state(), "")
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "incorrect password");
+
+        // A bcrypt row verifies through the hash.
+        let hash = store::crypto::hash_password("s3cret").unwrap();
+        let state = Script::new().q([hashed_row(hash.clone())]).state();
+        assert_eq!(find(&state, "s3cret").await.unwrap(), 42);
+        let err = find(&Script::new().q([hashed_row(hash)]).state(), "wrong")
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "incorrect password");
+
+        // A failing lookup answers Unavailable — not Internal.
+        let err = find_user_credential(&state_bare().db, 0, "USERNAME", "alice", "k-123", false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::Unavailable, "db error")
+        );
+    }
+
+    #[tokio::test]
+    async fn change_credential_verifies_the_old_and_writes_the_new() {
+        // The wire forms unwrap first; a malformed one is refused per side.
+        let state = Script::new().state();
+        let err = change_credential(&state.db, None, 0, "alice", "not-base64!!", "k-new", true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "invalid old credential format");
+        let err = change_credential(
+            &state.db,
+            None,
+            0,
+            "alice",
+            "h1EAUNtwVm48wiz7iW1sjw==",
+            "not-base64!!",
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.message(), "invalid new credential format");
+        assert!(sql_log(&state.db).is_empty());
+
+        // A missing row is not found.
+        let state = Script::new().none().state();
+        let err = change_credential(&state.db, Some(3), 0, "alice", "k-123", "k-new", false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "user credential not found")
+        );
+        // A wrong old credential is refused.
+        let state = Script::new().q([api_key_row()]).state();
+        let err = change_credential(&state.db, None, 0, "alice", "k-124", "k-new", false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "invalid old password");
+        // A verbatim row cannot take an empty new credential.
+        let state = Script::new().q([api_key_row()]).state();
+        let err = change_credential(&state.db, None, 0, "alice", "k-123", "", false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "new credential cannot be empty");
+
+        // The happy path: the lookup rides the tenant scope, then the write.
+        let state = Script::new().q([api_key_row()]).q([api_key_row()]).state();
+        change_credential(&state.db, Some(3), 0, "alice", "k-123", "k-new", false)
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains(r#""tenant_id" = "#), "{}", log[0]);
+        assert!(
+            log[1].starts_with("UPDATE \"sys_user_credentials\""),
+            "{}",
+            log[1]
+        );
+        // Both wire forms compare through the unwrap ("admin").
+        let state = Script::new()
+            .q([entity::Model {
+                credential: Some("admin".into()),
+                ..api_key_row()
+            }])
+            .q([api_key_row()])
+            .state();
+        change_credential(
+            &state.db,
+            None,
+            0,
+            "alice",
+            "h1EAUNtwVm48wiz7iW1sjw==",
+            "h1EAUNtwVm48wiz7iW1sjw==",
+            true,
+        )
+        .await
+        .unwrap();
+
+        // A bcrypt row verifies the old against the hash and stores the
+        // new as a hash.
+        let hash = store::crypto::hash_password("old-pass").unwrap();
+        let state = Script::new()
+            .q([hashed_row(hash)])
+            .q([hashed_row(String::new())])
+            .state();
+        change_credential(&state.db, None, 0, "alice", "old-pass", "new-pass", false)
+            .await
+            .unwrap();
+        let bound = bound_values(&state.db).pop().unwrap();
+        assert!(
+            bound
+                .iter()
+                .any(|v| matches!(v, sea_orm::Value::String(Some(h)) if h.starts_with("$2"))),
+            "{bound:?}"
+        );
+        // The write failing surfaces as Internal.
+        let state = Script::new().q([api_key_row()]).state();
+        let err = change_credential(&state.db, None, 0, "alice", "k-123", "k-new", false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn reset_credential_writes_the_new_without_the_old_check() {
+        let state = Script::new().state();
+        let err = reset_credential(&state.db, None, 0, "alice", "not-base64!!", true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "invalid new credential format");
+        let state = Script::new().none().state();
+        let err = reset_credential(&state.db, None, 0, "alice", "k-new", false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "user credential not found");
+        let state = Script::new().q([api_key_row()]).state();
+        let err = reset_credential(&state.db, None, 0, "alice", "", false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "new credential cannot be empty");
+
+        let state = Script::new().q([api_key_row()]).q([api_key_row()]).state();
+        reset_credential(&state.db, Some(3), 0, "alice", "k-new", false)
+            .await
+            .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains(r#""tenant_id" = "#), "{}", log[0]);
+        assert!(
+            log[1].starts_with("UPDATE \"sys_user_credentials\""),
+            "{}",
+            log[1]
+        );
+        // An unknown identity-type number folds onto USERNAME; a failing
+        // write surfaces as Internal.
+        let state = Script::new().q([api_key_row()]).state();
+        let err = reset_credential(&state.db, None, 999, "alice", "k-new", false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn generated_crud_faces_answer_hit_miss_and_failure() {
+        let state = Script::new().q([api_key_row()]).state();
+        assert_eq!(user_credentials_by_id(&state.db, 9).await.unwrap().id, 9);
+        let state = Script::new().none().state();
+        let err = user_credentials_by_id(&state.db, 9).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "user credentials not found")
+        );
+        let err = user_credentials_by_id(&state_bare().db, 9)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let fresh = entity::ActiveModel {
+            identifier: Set(Some("alice".into())),
+            ..Default::default()
+        };
+        let state = Script::new().q([api_key_row()]).state();
+        assert_eq!(
+            insert_user_credentials(&state.db, fresh.clone())
+                .await
+                .unwrap()
+                .id,
+            9
+        );
+        let err = insert_user_credentials(&state_bare().db, fresh)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let patched = entity::ActiveModel {
+            credential: Set(Some("k-456".into())),
+            ..api_key_row().into()
+        };
+        let state = Script::new().q([api_key_row()]).state();
+        assert_eq!(
+            update_user_credentials(&state.db, patched.clone())
+                .await
+                .unwrap()
+                .id,
+            9
+        );
+        let err = update_user_credentials(&state_bare().db, patched)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let state = Script::new().exec(1).state();
+        delete_user_credentials(&state.db, 9).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_user_credentials\""));
+        let err = delete_user_credentials(&state_bare().db, 9)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

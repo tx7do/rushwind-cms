@@ -92,3 +92,200 @@ pub async fn role_ids_by_codes(
         .map_err(db_status)?;
     Ok(rows.into_iter().map(|r| r.id).collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+    use sea_orm::Set;
+
+    /// A role row under tenant 3; `code` is the column the code faces read.
+    fn role(id: i64, code: Option<&str>) -> sys_roles::Model {
+        sys_roles::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            remark: None,
+            description: None,
+            sort_order: None,
+            tenant_id: Some(3),
+            status: "ON".into(),
+            name: Some(format!("role-{id}")),
+            code: code.map(str::to_string),
+            is_protected: false,
+            r#type: "SYSTEM".into(),
+            parent_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn roles_by_id_answers_the_row_or_the_labelled_not_found() {
+        let state = Script::new().q([role(11, Some("editor"))]).state();
+        let got = roles_by_id(&state.db, 11).await.unwrap();
+        assert_eq!((got.id, got.code.as_deref()), (11, Some("editor")));
+        assert!(
+            sql_log(&state.db)[0].contains(r#""sys_roles"."id" = $1"#),
+            "the lookup rides the primary key"
+        );
+        // A miss is the not-found answer with the resource label.
+        let state = Script::new().none().state();
+        let err = roles_by_id(&state.db, 11).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "roles not found")
+        );
+        // A failing statement surfaces as Internal.
+        let err = roles_by_id(&state_bare().db, 11).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_update_and_delete_speak_the_expected_statements() {
+        // The insert answers through RETURNING (the PostgreSQL dialect).
+        let state = Script::new().q([role(11, Some("editor"))]).state();
+        let inserted = insert_roles(
+            &state.db,
+            sys_roles::ActiveModel {
+                name: Set(Some("编辑".into())),
+                status: Set("ON".into()),
+                r#type: Set("SYSTEM".into()),
+                is_protected: Set(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(inserted.id, 11);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_roles\""),
+            "{}",
+            log[0]
+        );
+        // A failing insert surfaces as Internal.
+        let err = insert_roles(
+            &state_bare().db,
+            sys_roles::ActiveModel {
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        // The update writes the set columns and answers the written row.
+        let state = Script::new().q([role(11, Some("editor"))]).state();
+        let updated = update_roles(
+            &state.db,
+            sys_roles::ActiveModel {
+                name: Set(Some("主编".into())),
+                ..role(11, Some("editor")).into()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.id, 11);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("UPDATE \"sys_roles\""), "{}", log[0]);
+        assert!(log[0].contains(r#""sys_roles"."id" = $2"#), "{}", log[0]);
+        // A failing update surfaces as Internal.
+        let err = update_roles(
+            &state_bare().db,
+            sys_roles::ActiveModel {
+                name: Set(Some("主编".into())),
+                ..role(11, Some("editor")).into()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        // The delete is a plain exec.
+        let state = Script::new().exec(1).state();
+        delete_roles(&state.db, 11).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_roles\""));
+        let err = delete_roles(&state_bare().db, 11).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn roles_by_ids_is_empty_in_empty_out_and_batches_otherwise() {
+        let state = Script::new().state();
+        assert!(roles_by_ids(&state.db, &[]).await.unwrap().is_empty());
+        assert!(
+            sql_log(&state.db).is_empty(),
+            "an empty batch never queries"
+        );
+
+        let state = Script::new()
+            .q([role(11, Some("a")), role(12, None)])
+            .state();
+        let rows = roles_by_ids(&state.db, &[11, 12]).await.unwrap();
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [11, 12]);
+        assert!(
+            sql_log(&state.db)[0].contains(" IN ("),
+            "the batch rides IN"
+        );
+
+        let err = roles_by_ids(&state_bare().db, &[11]).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn role_codes_by_ids_drops_the_codeless_rows() {
+        let state = Script::new().state();
+        assert!(role_codes_by_ids(&state.db, &[]).await.unwrap().is_empty());
+        assert!(sql_log(&state.db).is_empty());
+
+        let state = Script::new()
+            .q([
+                role(11, Some("editor")),
+                role(12, None),
+                role(13, Some("viewer")),
+            ])
+            .state();
+        let codes = role_codes_by_ids(&state.db, &[11, 12, 13]).await.unwrap();
+        assert_eq!(codes, ["editor", "viewer"]);
+        let err = role_codes_by_ids(&state_bare().db, &[11])
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn role_ids_by_codes_scopes_the_query_to_the_tenant() {
+        let state = Script::new().state();
+        assert!(role_ids_by_codes(&state.db, &[], 3)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(sql_log(&state.db).is_empty());
+
+        let state = Script::new()
+            .q([role(11, Some("editor")), role(12, Some("viewer"))])
+            .state();
+        let ids = role_ids_by_codes(&state.db, &["editor".into(), "viewer".into()], 3)
+            .await
+            .unwrap();
+        assert_eq!(ids, [11, 12]);
+        let log = sql_log(&state.db);
+        // The code set and the tenant scope both ride the predicate.
+        assert!(log[0].contains(r#""sys_roles"."code" IN ("#), "{}", log[0]);
+        assert!(
+            log[0].contains(r#""sys_roles"."tenant_id" = "#),
+            "{}",
+            log[0]
+        );
+
+        let err = role_ids_by_codes(&state_bare().db, &["editor".into()], 3)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

@@ -80,3 +80,178 @@ pub async fn user_roles_by_user_id(
     }
     query.all(db).await.map_err(db_status)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+    use chrono::TimeZone as _;
+    use sea_orm::Set;
+
+    /// A binding row; `end_at` is the column the expiry filter reads.
+    fn binding(
+        id: i64,
+        user_id: i64,
+        role_id: i64,
+        end_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    ) -> sys_user_roles::Model {
+        sys_user_roles::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(3),
+            user_id,
+            role_id,
+            start_at: None,
+            end_at,
+            assigned_at: None,
+            assigned_by: None,
+            is_primary: true,
+            status: "ACTIVE".into(),
+        }
+    }
+
+    fn in_the_past() -> chrono::DateTime<chrono::FixedOffset> {
+        chrono::Utc
+            .with_ymd_and_hms(2020, 1, 1, 0, 0, 0)
+            .unwrap()
+            .fixed_offset()
+    }
+
+    #[tokio::test]
+    async fn user_roles_by_id_answers_the_row_or_the_labelled_not_found() {
+        let state = Script::new().q([binding(1, 7, 11, None)]).state();
+        let got = user_roles_by_id(&state.db, 1).await.unwrap();
+        assert_eq!((got.user_id, got.role_id), (7, 11));
+        let state = Script::new().none().state();
+        let err = user_roles_by_id(&state.db, 1).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "user roles not found")
+        );
+        let err = user_roles_by_id(&state_bare().db, 1).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_update_and_delete_speak_the_expected_statements() {
+        let fresh = sys_user_roles::ActiveModel {
+            user_id: Set(7),
+            role_id: Set(11),
+            is_primary: Set(true),
+            status: Set("ACTIVE".into()),
+            ..Default::default()
+        };
+        let state = Script::new().q([binding(1, 7, 11, None)]).state();
+        let inserted = insert_user_roles(&state.db, fresh.clone()).await.unwrap();
+        assert_eq!(inserted.id, 1);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_user_roles\""),
+            "{}",
+            log[0]
+        );
+        let err = insert_user_roles(&state_bare().db, fresh)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        // The update writes the set columns and answers the written row.
+        let state = Script::new().q([binding(1, 7, 11, None)]).state();
+        let updated = update_user_roles(
+            &state.db,
+            sys_user_roles::ActiveModel {
+                status: Set("DISABLED".into()),
+                ..binding(1, 7, 11, None).into()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.id, 1);
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("UPDATE \"sys_user_roles\""),
+            "{}",
+            log[0]
+        );
+        let err = update_user_roles(
+            &state_bare().db,
+            sys_user_roles::ActiveModel {
+                status: Set("DISABLED".into()),
+                ..binding(1, 7, 11, None).into()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        // The delete is a plain exec.
+        let state = Script::new().exec(1).state();
+        delete_user_roles(&state.db, 1).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_user_roles\""));
+        let err = delete_user_roles(&state_bare().db, 1).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn user_role_ids_reads_the_bindings_and_skips_user_zero() {
+        let state = Script::new().state();
+        assert!(user_role_ids(&state.db, 0, true).await.unwrap().is_empty());
+        assert!(sql_log(&state.db).is_empty(), "user 0 never queries");
+
+        let state = Script::new()
+            .q([binding(1, 7, 11, None), binding(2, 7, 12, None)])
+            .state();
+        assert_eq!(user_role_ids(&state.db, 7, true).await.unwrap(), [11, 12]);
+        let err = user_role_ids(&state_bare().db, 7, true).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn user_roles_by_user_id_filters_the_expired_unless_asked() {
+        let state = Script::new().state();
+        assert!(user_roles_by_user_id(&state.db, 0, false)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(sql_log(&state.db).is_empty());
+
+        // Without include_expired the live window rides the predicate.
+        let state = Script::new().q([binding(1, 7, 11, None)]).state();
+        let rows = user_roles_by_user_id(&state.db, 7, false).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let log = sql_log(&state.db);
+        assert!(
+            log[0].contains(r#""sys_user_roles"."user_id" = $1"#),
+            "{}",
+            log[0]
+        );
+        assert!(log[0].contains(r#""end_at" IS NULL"#), "{}", log[0]);
+        assert!(log[0].contains(r#""end_at" > "#), "{}", log[0]);
+
+        // With include_expired the window predicate is absent — the
+        // expired binding reads through.
+        let state = Script::new()
+            .q([
+                binding(1, 7, 11, None),
+                binding(2, 7, 12, Some(in_the_past())),
+            ])
+            .state();
+        let rows = user_roles_by_user_id(&state.db, 7, true).await.unwrap();
+        assert_eq!(rows.iter().map(|r| r.role_id).collect::<Vec<_>>(), [11, 12]);
+        let log = sql_log(&state.db);
+        let where_clause = log[0].split("WHERE").nth(1).unwrap_or("");
+        assert!(!where_clause.contains("\"end_at\""), "{}", log[0]);
+
+        let err = user_roles_by_user_id(&state_bare().db, 7, true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

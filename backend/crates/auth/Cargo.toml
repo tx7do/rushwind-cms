@@ -19,3 +19,8 @@ rushwind-http-binding = { git = "https://github.com/tx7do/rushwind", rev = "3f14
 axum = { version = "0.8", default-features = false, features = ["matched-path"] }
 base64 = "0.22"
 serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
+# The oneshot service driver of the gate tests.
+tower = { version = "0.5", features = ["util"] }

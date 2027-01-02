@@ -253,3 +253,339 @@ impl imv1::internal_message_category_service_server::InternalMessageCategoryServ
     }
 }
 use crate::data::internal_message_category_repo;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use proto::proto::pagination::PagingRequest;
+    use proto::proto::internal_message::service::v1::internal_message_category_service_server::InternalMessageCategoryService as _;
+    use proto::proto::internal_message::service::v1::{
+        CreateInternalMessageCategoryRequest, DeleteInternalMessageCategoryRequest,
+        GetInternalMessageCategoryRequest, InternalMessageCategory, UpdateInternalMessageCategoryRequest,
+    };
+    use std::sync::Arc;
+
+    fn cat_row(id: i64, parent: Option<i64>) -> internal_message_categories::Model {
+        internal_message_categories::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            is_enabled: Some(true),
+            sort_order: Some(1),
+            path: None,
+            remark: None,
+            tenant_id: Some(0),
+            name: Some(format!("c{id}")),
+            code: None,
+            icon_url: None,
+            depth: Some(0),
+            parent_id: parent,
+        }
+    }
+
+    fn cat_data() -> Option<InternalMessageCategory> {
+        Some(InternalMessageCategory {
+            name: Some("公告".into()),
+            code: Some("notice".into()),
+            sort_order: Some(2),
+            is_enabled: Some(true),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn ensure_parent_acyclic_walks_the_parent_chain() {
+        // A zero parent is always fine (no query at all).
+        let state = Script::new().state();
+        ensure_parent_acyclic(&state.db, 1, 0).await.unwrap();
+        assert!(sql_log(&state.db).is_empty());
+        // Self-parent is refused before any query.
+        let err = ensure_parent_acyclic(&state.db, 1, 1).await.unwrap_err();
+        assert_eq!(err.message(), "parent cannot be itself");
+
+        // A missing parent defers to the foreign key.
+        let state = Script::new().none().state();
+        ensure_parent_acyclic(&state.db, 1, 5).await.unwrap();
+
+        // A direct cycle: the parent's parent is the self id.
+        let state = Script::new().q([cat_row(5, Some(1))]).state();
+        let err = ensure_parent_acyclic(&state.db, 1, 5).await.unwrap_err();
+        assert_eq!(err.message(), "parent cannot be itself or its descendant");
+
+        // A deep cycle two hops up.
+        let state = Script::new()
+            .q([cat_row(5, Some(6))])
+            .q([cat_row(6, Some(1))])
+            .state();
+        let err = ensure_parent_acyclic(&state.db, 1, 5).await.unwrap_err();
+        assert_eq!(err.message(), "parent cannot be itself or its descendant");
+
+        // A chain that reaches a root terminates clean.
+        let state = Script::new()
+            .q([cat_row(5, Some(6))])
+            .q([cat_row(6, None)])
+            .state();
+        ensure_parent_acyclic(&state.db, 1, 5).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_maps_the_paged_rows_and_their_total() {
+        let state = Script::new().q([count_row(1)]).q([cat_row(1, None)]).state();
+        let svc = InternalMessageCategoryService {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        let item = &resp.items[0];
+        assert_eq!(item.id, Some(1));
+        assert_eq!(item.name.as_deref(), Some("c1"));
+        assert_eq!(item.sort_order, Some(1));
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("COUNT(*)"), "{}", log[0]);
+        // The page query failing answers Internal.
+        let svc = InternalMessageCategoryService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn count_reads_the_aggregate() {
+        let svc = InternalMessageCategoryService {
+            state: Script::new().q([count_row(5)]).state(),
+        };
+        let resp = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.count, 5);
+        let svc = InternalMessageCategoryService {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .count(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_resolves_only_by_id() {
+        let req = |q: Option<imv1::get_internal_message_category_request::QueryBy>| {
+            Request::new(GetInternalMessageCategoryRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let svc = InternalMessageCategoryService {
+            state: Script::new().q([cat_row(2, None)]).state(),
+        };
+        let got = svc
+            .get(req(Some(imv1::get_internal_message_category_request::QueryBy::Id(2))))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.id, Some(2));
+
+        let svc = InternalMessageCategoryService { state: state_bare() };
+        let err = svc.get(req(None)).await.unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+        let svc = InternalMessageCategoryService {
+            state: Script::new().none().state(),
+        };
+        let err = svc
+            .get(req(Some(imv1::get_internal_message_category_request::QueryBy::Id(9))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn create_guards_the_parent_then_inserts() {
+        let svc = InternalMessageCategoryService { state: state_bare() };
+        let err = svc
+            .create(Request::new(CreateInternalMessageCategoryRequest {
+                data: None,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+        // Self-parent: refused before any query.
+        let err = svc
+            .create(Request::new(CreateInternalMessageCategoryRequest {
+                data: Some(InternalMessageCategory {
+                    id: Some(3),
+                    parent_id: Some(3),
+                    ..cat_data().unwrap()
+                }),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "parent cannot be itself");
+
+        // A zero parent inserts straight through RETURNING.
+        let state = Script::new().q([cat_row(4, None)]).state();
+        let svc = InternalMessageCategoryService {
+            state: Arc::clone(&state),
+        };
+        svc.create(Request::new(CreateInternalMessageCategoryRequest {
+            data: cat_data(),
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("INSERT INTO \"internal_message_categories\""),
+            "{}",
+            log[0]
+        );
+
+        // The acyclicity lookup failing surfaces as Internal.
+        let svc = InternalMessageCategoryService { state: state_bare() };
+        let err = svc
+            .create(Request::new(CreateInternalMessageCategoryRequest {
+                data: Some(InternalMessageCategory {
+                    parent_id: Some(5),
+                    ..cat_data().unwrap()
+                }),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn update_follows_allow_missing_and_guards_the_parent() {
+        let svc = InternalMessageCategoryService { state: state_bare() };
+        let err = svc
+            .update(Request::new(UpdateInternalMessageCategoryRequest {
+                id: 1,
+                data: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "data required");
+
+        let update = |allow_missing: bool, parent: Option<i64>| {
+            Request::new(UpdateInternalMessageCategoryRequest {
+                id: 1,
+                allow_missing: Some(allow_missing),
+                data: Some(InternalMessageCategory {
+                    name: Some("改名".into()),
+                    parent_id: parent,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        // Missing with the switch: the create fallback (created_by swaps
+        // in updated_by's value).
+        let state = Script::new().none().q([cat_row(3, None)]).state();
+        let svc = InternalMessageCategoryService {
+            state: Arc::clone(&state),
+        };
+        svc.update(update(true, None)).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(
+            log[1].starts_with("INSERT INTO \"internal_message_categories\""),
+            "{}",
+            log[1]
+        );
+
+        // Present with the switch: the plain bulk update.
+        let state = Script::new().q([cat_row(1, None)]).exec(1).state();
+        let svc = InternalMessageCategoryService {
+            state: Arc::clone(&state),
+        };
+        svc.update(update(true, None)).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(
+            log[1].starts_with("UPDATE \"internal_message_categories\""),
+            "{}",
+            log[1]
+        );
+
+        // A parent change walks the chain; a clean chain updates.
+        let state = Script::new().q([cat_row(5, None)]).exec(1).state();
+        let svc = InternalMessageCategoryService {
+            state: Arc::clone(&state),
+        };
+        svc.update(update(false, Some(5))).await.unwrap();
+
+        // A cycle is refused before the write.
+        let state = Script::new().q([cat_row(5, Some(1))]).state();
+        let svc = InternalMessageCategoryService {
+            state: Arc::clone(&state),
+        };
+        let err = svc.update(update(false, Some(5))).await.unwrap_err();
+        assert_eq!(err.message(), "parent cannot be itself or its descendant");
+
+        // The bulk update failing surfaces as Internal.
+        let svc = InternalMessageCategoryService { state: state_bare() };
+        let err = svc.update(update(false, None)).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn delete_sweeps_the_whole_subtree() {
+        let svc = InternalMessageCategoryService { state: state_bare() };
+        let err = svc
+            .delete(Request::new(DeleteInternalMessageCategoryRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "query_by required");
+
+        // The BFS loads the children (1 query), then the leaf level
+        // misses, then the ids + the root delete together.
+        let state = Script::new()
+            .q([cat_row(2, Some(1)), cat_row(3, Some(1))])
+            .none()
+            .exec(3)
+            .state();
+        let svc = InternalMessageCategoryService {
+            state: Arc::clone(&state),
+        };
+        svc.delete(Request::new(DeleteInternalMessageCategoryRequest {
+            query_by: Some(imv1::delete_internal_message_category_request::QueryBy::Id(1)),
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 3);
+        assert!(log[0].contains("\"parent_id\""), "{}", log[0]);
+        assert!(
+            log[2].starts_with("DELETE FROM \"internal_message_categories\""),
+            "{}",
+            log[2]
+        );
+
+        // The BFS failing surfaces as Internal.
+        let svc = InternalMessageCategoryService { state: state_bare() };
+        let err = svc
+            .delete(Request::new(DeleteInternalMessageCategoryRequest {
+                query_by: Some(imv1::delete_internal_message_category_request::QueryBy::Id(1)),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

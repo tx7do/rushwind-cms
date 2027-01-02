@@ -38,6 +38,7 @@ dependencies = [
  "serde_urlencoded",
  "serde_yaml",
  "store",
+ "testkit",
  "tokio",
  "tonic",
  "tonic-prost",
@@ -180,6 +181,7 @@ dependencies = [
  "serde_urlencoded",
  "serde_yaml",
  "store",
+ "testkit",
  "tokio",
  "tonic",
  "tonic-prost",
@@ -564,6 +566,8 @@ dependencies = [
  "rushwind-authn-gate",
  "rushwind-http-binding",
  "serde_json",
+ "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -1012,6 +1016,7 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "store",
+ "testkit",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -4538,6 +4543,15 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "testkit"
+version = "0.0.1"
+dependencies = [
+ "redis",
+ "sha1_smol",
+ "tokio",
 ]
 
 [[package]]

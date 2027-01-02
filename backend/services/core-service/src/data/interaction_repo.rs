@@ -301,3 +301,279 @@ pub async fn post_watch_targets_of_user<C: ConnectionTrait>(
         .filter_map(|r| r.post_id)
         .collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, Script};
+
+    fn counter(id: i64, count: i64) -> interaction_counters::Model {
+        interaction_counters::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            tenant_id: Some(0),
+            target_type: Some(1),
+            target_id: Some(9),
+            metric: Some(1),
+            count: Some(count),
+        }
+    }
+
+    fn like(id: i64, post_id: i64) -> post_likes::Model {
+        post_likes::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            tenant_id: Some(0),
+            user_id: Some(2),
+            post_id: Some(post_id),
+        }
+    }
+
+    fn watch(id: i64, post_id: i64) -> post_watches::Model {
+        post_watches::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            tenant_id: Some(0),
+            user_id: Some(2),
+            post_id: Some(post_id),
+        }
+    }
+
+    fn comment_like(id: i64, comment_id: i64) -> comment_likes::Model {
+        comment_likes::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            tenant_id: Some(0),
+            user_id: Some(2),
+            comment_id: Some(comment_id),
+        }
+    }
+
+    #[tokio::test]
+    async fn finders_resolve_hit_miss_and_failure() {
+        let got = interaction_counters_by_id(&Script::new().q([counter(1, 5)]).state().db, 1)
+            .await
+            .unwrap();
+        assert_eq!(got.count, Some(5));
+        let err = interaction_counters_by_id(&Script::new().none().state().db, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "interaction counters not found")
+        );
+        let err = interaction_counters_by_id(&Script::new().q_err(db_err()).state().db, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        // The ledgers carry their own labels.
+        let err = post_likes_by_id(&Script::new().none().state().db, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "post likes not found");
+        let err = post_watches_by_id(&Script::new().none().state().db, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "post watches not found");
+    }
+
+    #[tokio::test]
+    async fn writes_round_trip_every_ledger_table() {
+        // The counters insert/update ride RETURNING; the delete is a plain exec.
+        let state = Script::new()
+            .q([counter(1, 5)])
+            .q([counter(1, 7)])
+            .exec(1)
+            .state();
+        insert_interaction_counters(
+            &state.db,
+            interaction_counters::ActiveModel {
+                count: Set(Some(5)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut a: interaction_counters::ActiveModel = counter(1, 5).into();
+        a.count = Set(Some(7));
+        update_interaction_counters(&state.db, a).await.unwrap();
+        delete_interaction_counters(&state.db, 1).await.unwrap();
+
+        // post_likes / post_watches ride the same three faces.
+        let state = Script::new()
+            .q([like(1, 9)])
+            .q([like(1, 9)])
+            .exec(1)
+            .q([watch(1, 9)])
+            .q([watch(1, 9)])
+            .exec(1)
+            .state();
+        insert_post_likes(&state.db, Default::default()).await.unwrap();
+        let mut a: post_likes::ActiveModel = like(1, 9).into();
+        a.post_id = Set(Some(8));
+        update_post_likes(&state.db, a).await.unwrap();
+        delete_post_likes(&state.db, 1).await.unwrap();
+        insert_post_watches(&state.db, Default::default()).await.unwrap();
+        let mut a: post_watches::ActiveModel = watch(1, 9).into();
+        a.post_id = Set(Some(8));
+        update_post_watches(&state.db, a).await.unwrap();
+        delete_post_watches(&state.db, 1).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 6);
+        assert!(log[0].starts_with("INSERT INTO \"post_likes\""), "{}", log[0]);
+        assert!(log[1].starts_with("UPDATE \"post_likes\""), "{}", log[1]);
+        assert!(log[2].starts_with("DELETE FROM \"post_likes\""), "{}", log[2]);
+        assert!(log[3].starts_with("INSERT INTO \"post_watches\""), "{}", log[3]);
+        assert!(log[4].starts_with("UPDATE \"post_watches\""), "{}", log[4]);
+        assert!(log[5].starts_with("DELETE FROM \"post_watches\""), "{}", log[5]);
+        // A failing write surfaces as Internal.
+        let err = insert_post_likes(&Script::new().state().db, Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn counter_of_reads_the_value_or_zero() {
+        let got = counter_of(&Script::new().q([counter(1, 5)]).state().db, 1, 9, 1)
+            .await
+            .unwrap();
+        assert_eq!(got, 5);
+        // The missing row reads 0.
+        let got = counter_of(&Script::new().none().state().db, 1, 9, 1)
+            .await
+            .unwrap();
+        assert_eq!(got, 0);
+        // The lookup failing is an error (the caller decides).
+        let err = counter_of(&Script::new().q_err(db_err()).state().db, 1, 9, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn adjust_counter_creates_updates_and_zeroes_out() {
+        // Missing row + positive delta: created fresh.
+        let state = Script::new().none().q([counter(3, 2)]).state();
+        adjust_counter(&state.db, 0, 1, 9, 1, 2).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("\"interaction_counters\""), "{}", log[0]);
+        assert!(
+            log[1].starts_with("INSERT INTO \"interaction_counters\""),
+            "{}",
+            log[1]
+        );
+
+        // Missing row + non-positive delta: the idempotent no-op.
+        let state = Script::new().none().state();
+        adjust_counter(&state.db, 0, 1, 9, 1, -1).await.unwrap();
+        assert_eq!(sql_log(&state.db).len(), 1);
+
+        // Present row + positive next: the count updates in place.
+        let state = Script::new().q([counter(3, 2)]).q([counter(3, 5)]).state();
+        adjust_counter(&state.db, 0, 1, 9, 1, 3).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(
+            log[1].starts_with("UPDATE \"interaction_counters\""),
+            "{}",
+            log[1]
+        );
+
+        // A row pushed to zero drops itself.
+        let state = Script::new().q([counter(3, 2)]).exec(1).state();
+        adjust_counter(&state.db, 0, 1, 9, 1, -2).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(
+            log[1].starts_with("DELETE FROM \"interaction_counters\""),
+            "{}",
+            log[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn count_ledger_routes_to_the_right_table() {
+        // (1,1) counts post likes; (1,2) counts comment likes; the WATCH
+        // metric counts post watches whatever the target type; the rest
+        // falls to post likes.
+        let cases: [(i16, i16, &str); 5] = [
+            (1, 1, "post_likes"),
+            (1, 2, "comment_likes"),
+            (1, 3, "post_likes"),
+            (2, 1, "post_watches"),
+            (2, 2, "post_watches"),
+        ];
+        for (metric, target_type, table) in cases {
+            let state = Script::new().q([count_row(3)]).state();
+            let n = count_ledger(&state.db, metric, target_type, 9).await.unwrap();
+            assert_eq!(n, 3, "{metric}/{target_type}");
+            let log = sql_log(&state.db);
+            assert!(log[0].contains(table), "{}: {}", table, log[0]);
+        }
+        // A failing recount surfaces as Internal.
+        let err = count_ledger(&Script::new().q_err(db_err()).state().db, 1, 1, 9)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn ledger_wipes_report_the_rows_removed() {
+        let state = Script::new().exec(2).exec(3).exec(1).state();
+        assert_eq!(delete_post_likes_of_post(&state.db, 9).await.unwrap(), 2);
+        assert_eq!(delete_comment_likes_of_comment(&state.db, 9).await.unwrap(), 3);
+        assert_eq!(delete_post_watches_of_post(&state.db, 9).await.unwrap(), 1);
+        let log = sql_log(&state.db);
+        assert!(log[0].starts_with("DELETE FROM \"post_likes\""), "{}", log[0]);
+        assert!(
+            log[1].starts_with("DELETE FROM \"comment_likes\""),
+            "{}",
+            log[1]
+        );
+        assert!(
+            log[2].starts_with("DELETE FROM \"post_watches\""),
+            "{}",
+            log[2]
+        );
+        // A failing wipe surfaces as Internal.
+        let err = delete_post_likes_of_post(&Script::new().state().db, 9)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn user_target_scans_collect_the_ids() {
+        let state = Script::new()
+            .q([like(1, 5), like(2, 6)])
+            .q([comment_like(3, 7)])
+            .q([watch(4, 8)])
+            .state();
+        assert_eq!(post_like_targets_of_user(&state.db, 2).await.unwrap(), [5, 6]);
+        assert_eq!(comment_like_targets_of_user(&state.db, 2).await.unwrap(), [7]);
+        assert_eq!(post_watch_targets_of_user(&state.db, 2).await.unwrap(), [8]);
+        // A row without its target id drops out of the scan.
+        let mut dangling = like(9, 0);
+        dangling.post_id = None;
+        let state = Script::new().q([dangling]).state();
+        assert!(post_like_targets_of_user(&state.db, 2)
+            .await
+            .unwrap()
+            .is_empty());
+        // A failing scan surfaces as Internal.
+        let err = post_watch_targets_of_user(&Script::new().q_err(db_err()).state().db, 2)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

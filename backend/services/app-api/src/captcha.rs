@@ -129,13 +129,21 @@ mod tests {
     use super::*;
     use base64::Engine as _;
 
-    /// Live-Redis pin for the challenge lifecycle. Skips unless
-    /// `RUSHWIND_TEST_REDIS_URL` carries a DSN — CI runs without one and
-    /// passes vacuously.
-    async fn redis_of() -> Option<ConnectionManager> {
-        let url = std::env::var("RUSHWIND_TEST_REDIS_URL").ok()?;
-        let client = redis::Client::open(url).ok()?;
-        client.get_connection_manager().await.ok()
+    /// A live store for the faces under test: an env-pinned Redis wins
+    /// (`RUSHWIND_TEST_REDIS_URL`), otherwise the in-process fake
+    /// (the exact command surface these faces use).
+    async fn redis_of() -> ConnectionManager {
+        if let Ok(url) = std::env::var("RUSHWIND_TEST_REDIS_URL") {
+            if let Ok(client) = redis::Client::open(url) {
+                if let Ok(conn) = client.get_connection_manager().await {
+                    return conn;
+                }
+            }
+        }
+        testkit::fake_redis::FakeRedis::start()
+            .await
+            .manager()
+            .await
     }
 
     #[test]
@@ -169,10 +177,7 @@ mod tests {
 
     #[tokio::test]
     async fn challenge_is_single_use_case_sensitive_and_explicitly_destroyable() {
-        let Some(redis) = redis_of().await else {
-            eprintln!("skipped: RUSHWIND_TEST_REDIS_URL not set");
-            return;
-        };
+        let redis = redis_of().await;
         let mut conn = redis.clone();
         // Empty inputs never reach the store.
         assert!(!verify(&redis, "", "").await);

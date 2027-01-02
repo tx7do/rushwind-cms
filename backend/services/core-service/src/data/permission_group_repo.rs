@@ -65,3 +65,131 @@ pub async fn insert_permission_groups_bulk(
         .await
         .map_err(db_status)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+
+    fn group(id: i64) -> sys_permission_groups::Model {
+        sys_permission_groups::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            description: None,
+            status: "ON".into(),
+            sort_order: Some(1),
+            path: Some(format!("/g{id}")),
+            tenant_id: Some(0),
+            name: format!("g{id}"),
+            module: Some("sys".into()),
+            parent_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_groups_by_id_hits_misses_and_fails() {
+        let state = Script::new().q([group(1)]).state();
+        let got = permission_groups_by_id(&state.db, 1).await.unwrap();
+        assert_eq!(got.id, 1);
+
+        let state = Script::new().none().state();
+        let err = permission_groups_by_id(&state.db, 9).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "permission groups not found")
+        );
+        let err = permission_groups_by_id(&state_bare().db, 1).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_and_update_ride_the_returning_queue() {
+        let state = Script::new().q([group(2)]).state();
+        let got = insert_permission_groups(
+            &state.db,
+            sys_permission_groups::ActiveModel {
+                name: sea_orm::Set("g".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.id, 2);
+        assert!(sql_log(&state.db)[0].starts_with("INSERT INTO \"sys_permission_groups\""));
+        let err = insert_permission_groups(&state_bare().db, Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let mut ret = group(3);
+        ret.name = "改名".into();
+        let state = Script::new().q([ret]).state();
+        let mut a: sys_permission_groups::ActiveModel = group(3).into();
+        a.name = sea_orm::Set("改名".into());
+        let got = update_permission_groups(&state.db, a).await.unwrap();
+        assert_eq!(got.name, "改名");
+        assert!(sql_log(&state.db)[0].starts_with("UPDATE \"sys_permission_groups\""));
+    }
+
+    #[tokio::test]
+    async fn delete_permission_groups_sweeps_one_row() {
+        let state = Script::new().exec(1).state();
+        delete_permission_groups(&state.db, 1).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_permission_groups\""));
+        let err = delete_permission_groups(&state_bare().db, 1).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn truncate_biz_groups_sweeps_outside_the_sys_module() {
+        let state = Script::new().exec(2).state();
+        truncate_biz_groups(&state.db).await.unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0].starts_with("DELETE FROM \"sys_permission_groups\""),
+            "{}",
+            log[0]
+        );
+        let err = truncate_biz_groups(&state_bare().db).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_permission_groups_bulk_returns_the_rows_in_order() {
+        let state = Script::new().q([group(1), group(2)]).state();
+        let got = insert_permission_groups_bulk(
+            &state.db,
+            vec![
+                sys_permission_groups::ActiveModel {
+                    name: sea_orm::Set("a".into()),
+                    ..Default::default()
+                },
+                sys_permission_groups::ActiveModel {
+                    name: sea_orm::Set("b".into()),
+                    ..Default::default()
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].name, "g1");
+        assert_eq!(got[1].name, "g2");
+        let err = insert_permission_groups_bulk(
+            &state_bare().db,
+            vec![sys_permission_groups::ActiveModel {
+                name: sea_orm::Set("a".into()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

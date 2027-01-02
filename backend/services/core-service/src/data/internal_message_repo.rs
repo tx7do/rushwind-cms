@@ -41,3 +41,82 @@ pub async fn delete_internal_messages(db: &DatabaseConnection, id: i64) -> Statu
         .map_err(db_status)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sql_log, state_bare, Script};
+
+    fn msg(id: i64) -> internal_messages::Model {
+        internal_messages::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            created_by: None,
+            updated_by: None,
+            deleted_by: None,
+            tenant_id: Some(0),
+            title: Some(format!("t{id}")),
+            content: None,
+            sender_id: 7,
+            category_id: None,
+            status: Some("PUBLISHED".into()),
+            r#type: Some("NOTIFICATION".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_messages_by_id_hits_misses_and_fails() {
+        let state = Script::new().q([msg(1)]).state();
+        let got = internal_messages_by_id(&state.db, 1).await.unwrap();
+        assert_eq!(got.id, 1);
+
+        let state = Script::new().none().state();
+        let err = internal_messages_by_id(&state.db, 9).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::NotFound, "internal messages not found")
+        );
+        let err = internal_messages_by_id(&state_bare().db, 1).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn insert_and_update_ride_the_returning_queue() {
+        let state = Script::new().q([msg(2)]).state();
+        let got = insert_internal_messages(
+            &state.db,
+            internal_messages::ActiveModel {
+                title: sea_orm::Set(Some("t".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.id, 2);
+        assert!(sql_log(&state.db)[0].starts_with("INSERT INTO \"internal_messages\""));
+        let err = insert_internal_messages(&state_bare().db, Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        let mut ret = msg(3);
+        ret.title = Some("新".into());
+        let state = Script::new().q([ret]).state();
+        let mut a: internal_messages::ActiveModel = msg(3).into();
+        a.title = sea_orm::Set(Some("新".into()));
+        let got = update_internal_messages(&state.db, a).await.unwrap();
+        assert_eq!(got.title.as_deref(), Some("新"));
+        assert!(sql_log(&state.db)[0].starts_with("UPDATE \"internal_messages\""));
+    }
+
+    #[tokio::test]
+    async fn delete_internal_messages_sweeps_one_row() {
+        let state = Script::new().exec(1).state();
+        delete_internal_messages(&state.db, 1).await.unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"internal_messages\""));
+        let err = delete_internal_messages(&state_bare().db, 1).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

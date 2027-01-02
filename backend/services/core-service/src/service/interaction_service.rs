@@ -402,3 +402,366 @@ mod tests {
         assert_eq!(metric_num(0), 0);
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::test_support::{
+        count_row, db_err, post, post_category, post_tag, post_translation, sql_log, state_bare,
+        Script,
+    };
+    use interactionv1::interaction_service_server::InteractionService as _;
+    use proto::proto::pagination::PagingRequest;
+
+    fn svc_of(state: &Arc<AppState>) -> InteractionService {
+        InteractionService {
+            state: Arc::clone(state),
+        }
+    }
+
+    /// A request carrying the operator identity the BFF forwards.
+    fn operator_request<T>(msg: T) -> Request<T> {
+        let mut request = Request::new(msg);
+        request.metadata_mut().insert("x-user-id", "7".parse().unwrap());
+        request
+    }
+
+    fn like_row(id: i64, post_id: i64) -> post_likes::Model {
+        post_likes::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            tenant_id: Some(0),
+            user_id: Some(7),
+            post_id: Some(post_id),
+        }
+    }
+
+    fn watch_row(id: i64, post_id: i64) -> post_watches::Model {
+        post_watches::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            tenant_id: Some(0),
+            user_id: Some(7),
+            post_id: Some(post_id),
+        }
+    }
+
+    fn comment_like_row(id: i64, comment_id: i64) -> comment_likes::Model {
+        comment_likes::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            tenant_id: Some(0),
+            user_id: Some(7),
+            comment_id: Some(comment_id),
+        }
+    }
+
+    fn counter_row(id: i64, metric: i16, count: i64) -> interaction_counters::Model {
+        interaction_counters::Model {
+            id,
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            tenant_id: Some(0),
+            target_type: Some(1),
+            target_id: Some(9),
+            metric: Some(metric),
+            count: Some(count),
+        }
+    }
+
+    #[tokio::test]
+    async fn like_and_unlike_maintain_the_ledger_and_counter() {
+        // A fresh like: the ledger insert, the counter insert, the read.
+        let state = Script::new()
+            .none()
+            .q([like_row(1, 9)])
+            .none()
+            .q([counter_row(2, 1, 1)])
+            .q([counter_row(2, 1, 1)])
+            .state();
+        let svc = svc_of(&state);
+        let resp = svc
+            .like(operator_request(interactionv1::LikeRequest {
+                target_id: 9,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.liked);
+        assert_eq!(resp.like_count, 1);
+        let log = sql_log(&state.db);
+        assert!(log[0].contains("\"post_likes\""), "{}", log[0]);
+        assert!(log[1].starts_with("INSERT INTO \"post_likes\""), "{}", log[1]);
+        assert!(
+            log[3].starts_with("INSERT INTO \"interaction_counters\""),
+            "{}",
+            log[3]
+        );
+
+        // A re-like is the idempotent no-op (only the read runs).
+        let state = Script::new()
+            .q([like_row(1, 9)])
+            .q([counter_row(2, 1, 4)])
+            .state();
+        let resp = svc_of(&state)
+            .like(operator_request(interactionv1::LikeRequest {
+                target_id: 9,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.liked);
+        assert_eq!(resp.like_count, 4);
+
+        // Unlike removes the ledger row and rolls the counter back.
+        let state = Script::new()
+            .q([like_row(1, 9)])
+            .exec(1)
+            .q([counter_row(2, 1, 1)])
+            .q([counter_row(2, 1, 0)])
+            .q([counter_row(2, 1, 0)])
+            .state();
+        let svc = svc_of(&state);
+        let resp = svc
+            .unlike(operator_request(interactionv1::LikeRequest {
+                target_id: 9,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!resp.liked);
+        assert_eq!(resp.like_count, 0);
+        let log = sql_log(&state.db);
+        assert!(log[1].starts_with("DELETE FROM \"post_likes\""), "{}", log[1]);
+        assert!(
+            log[3].starts_with("UPDATE \"interaction_counters\""),
+            "{}",
+            log[3]
+        );
+
+        // Unlike without a ledger row is the read-only no-op.
+        let state = Script::new().none().q([counter_row(2, 1, 0)]).state();
+        let resp = svc_of(&state)
+            .unlike(operator_request(interactionv1::LikeRequest {
+                target_id: 9,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!resp.liked);
+        assert_eq!(resp.like_count, 0);
+        // A failing ledger write surfaces as Internal.
+        let err = svc_of(&Script::new().none().state())
+            .like(operator_request(interactionv1::LikeRequest {
+                target_id: 9,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn watch_and_unwatch_mirror_the_like_ledger() {
+        // A fresh watch over the post_watches table and the WATCH metric.
+        let state = Script::new()
+            .none()
+            .q([watch_row(1, 9)])
+            .none()
+            .q([counter_row(2, 2, 1)])
+            .q([counter_row(2, 2, 1)])
+            .state();
+        let svc = svc_of(&state);
+        let resp = svc
+            .watch(operator_request(interactionv1::WatchRequest { post_id: 9 }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.watched);
+        assert_eq!(resp.watch_count, 1);
+        let log = sql_log(&state.db);
+        assert!(log[1].starts_with("INSERT INTO \"post_watches\""), "{}", log[1]);
+
+        // Unwatch rolls back.
+        let state = Script::new()
+            .q([watch_row(1, 9)])
+            .exec(1)
+            .q([counter_row(2, 2, 1)])
+            .q([counter_row(2, 2, 0)])
+            .q([counter_row(2, 2, 0)])
+            .state();
+        let resp = svc_of(&state)
+            .unwatch(operator_request(interactionv1::WatchRequest { post_id: 9 }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!resp.watched);
+        assert_eq!(resp.watch_count, 0);
+    }
+
+    #[tokio::test]
+    async fn get_interaction_status_marks_the_ledger_hits() {
+        // posts: liked off post_likes, watched off post_watches.
+        let state = Script::new()
+            .q([like_row(1, 1)])
+            .q([watch_row(2, 2)])
+            .state();
+        let resp = svc_of(&state)
+            .get_interaction_status(operator_request(interactionv1::GetInteractionStatusRequest {
+                target_type: 1,
+                target_ids: vec![1, 2],
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let s1 = &resp.statuses[&1];
+        assert!(s1.liked && !s1.watched);
+        let s2 = &resp.statuses[&2];
+        assert!(!s2.liked && s2.watched);
+
+        // comments: liked off comment_likes; watching never applies.
+        let state = Script::new().q([comment_like_row(3, 2)]).state();
+        let resp = svc_of(&state)
+            .get_interaction_status(operator_request(interactionv1::GetInteractionStatusRequest {
+                target_type: 2,
+                target_ids: vec![2],
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.statuses[&2].liked && !resp.statuses[&2].watched);
+
+        // An unknown family is a bad request.
+        let err = svc_of(&state_bare())
+            .get_interaction_status(operator_request(interactionv1::GetInteractionStatusRequest {
+                target_type: 0,
+                target_ids: vec![1],
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "invalid target type");
+        // The identity rides the metadata — the anonymous is refused.
+        let err = svc_of(&state_bare())
+            .get_interaction_status(Request::new(interactionv1::GetInteractionStatusRequest {
+                target_type: 1,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        // A failing ledger read answers Internal.
+        let err = svc_of(&Script::new().q_err(db_err()).state())
+            .get_interaction_status(operator_request(interactionv1::GetInteractionStatusRequest {
+                target_type: 1,
+                target_ids: vec![1],
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn list_watched_posts_drops_the_vanished() {
+        // The page of watch rows resolves each post with its relations.
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([watch_row(1, 5)])
+            .q([post(5)])
+            .q([post_translation(1, 5)])
+            .q([post_category(2, 5, 7)])
+            .q([post_tag(3, 5, 9)])
+            .state();
+        let svc = svc_of(&state);
+        let resp = svc
+            .list_watched_posts(operator_request(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        assert_eq!(resp.items[0].id, Some(5));
+        assert_eq!(resp.items[0].tag_ids, [9]);
+
+        // A vanished post drops out of the page instead of failing it.
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([watch_row(1, 5)])
+            .none()
+            .state();
+        let resp = svc_of(&state)
+            .list_watched_posts(operator_request(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        assert!(resp.items.is_empty());
+
+        // A failed relations read skips the row too.
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([watch_row(1, 5)])
+            .q([post(5)])
+            .q_err(db_err())
+            .state();
+        let resp = svc_of(&state)
+            .list_watched_posts(operator_request(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.items.is_empty());
+        // The identity rides the metadata — the anonymous is refused.
+        let err = svc_of(&state_bare())
+            .list_watched_posts(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn get_counts_reads_each_target_metric_pair() {
+        let state = Script::new()
+            .q([counter_row(1, 1, 3)])
+            .q([counter_row(2, 2, 7)])
+            .state();
+        let resp = svc_of(&state)
+            .get_counts(Request::new(interactionv1::GetCountsRequest {
+                target_ids: vec![9],
+                metrics: vec![1, 2],
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let map = &resp.counts[&9];
+        assert_eq!(map.counts[0].metric, 1);
+        assert_eq!(map.counts[0].count, 3);
+        assert_eq!(map.counts[1].metric, 2);
+        assert_eq!(map.counts[1].count, 7);
+
+        // A failing read folds onto zero — the face never fails.
+        let resp = svc_of(&state_bare())
+            .get_counts(Request::new(interactionv1::GetCountsRequest {
+                target_ids: vec![9],
+                metrics: vec![1],
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.counts[&9].counts[0].count, 0);
+    }
+}

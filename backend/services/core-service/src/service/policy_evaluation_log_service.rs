@@ -78,3 +78,137 @@ impl PolicyEvaluationLogService for PolicyEvaluationLogServiceImpl {
         Ok(Response::new(pbjson_types::Empty {}))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use permv1::get_policy_evaluation_log_request::QueryBy;
+    use permv1::{CreatePolicyEvaluationLogRequest, GetPolicyEvaluationLogRequest};
+    use proto::proto::pagination::PagingRequest;
+    use std::sync::Arc;
+
+    fn log_row(id: i64) -> store::entities::sys_policy_evaluation_logs::Model {
+        store::entities::sys_policy_evaluation_logs::Model {
+            id,
+            created_at: None,
+            tenant_id: Some(1),
+            user_id: 7,
+            membership_id: 8,
+            permission_id: 9,
+            policy_id: Some(4),
+            request_path: Some("/api/tasks".into()),
+            request_method: Some("GET".into()),
+            result: true,
+            effect_details: None,
+            scope_sql: None,
+            ip_address: Some("127.0.0.1".into()),
+            trace_id: None,
+            evaluation_context: None,
+            log_hash: None,
+            signature: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn list_maps_the_paged_rows_and_their_total() {
+        let state = Script::new().q([count_row(1)]).q([log_row(1)]).state();
+        let svc = PolicyEvaluationLogServiceImpl {
+            state: Arc::clone(&state),
+        };
+        let resp = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.total, 1);
+        let item = &resp.items[0];
+        assert_eq!(item.id, Some(1));
+        assert_eq!(item.user_id, Some(7));
+        assert_eq!(item.permission_id, Some(9));
+        assert_eq!(item.result, Some(true));
+        assert_eq!(item.request_path.as_deref(), Some("/api/tasks"));
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("COUNT(*)"), "{}", log[0]);
+        // The page query failing answers Internal.
+        let svc = PolicyEvaluationLogServiceImpl {
+            state: Script::new().q_err(db_err()).state(),
+        };
+        let err = svc
+            .list(Request::new(PagingRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn get_resolves_only_by_id() {
+        let req = |q: Option<QueryBy>| {
+            Request::new(GetPolicyEvaluationLogRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
+        let svc = PolicyEvaluationLogServiceImpl {
+            state: Script::new().q([log_row(2)]).state(),
+        };
+        let got = svc.get(req(Some(QueryBy::Id(2)))).await.unwrap().into_inner();
+        assert_eq!(got.id, Some(2));
+        assert_eq!(got.membership_id, Some(8));
+
+        let svc = PolicyEvaluationLogServiceImpl { state: state_bare() };
+        let err = svc.get(req(None)).await.unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (tonic::Code::InvalidArgument, "query_by required")
+        );
+        let svc = PolicyEvaluationLogServiceImpl {
+            state: Script::new().none().state(),
+        };
+        let err = svc.get(req(Some(QueryBy::Id(9)))).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn create_appends_and_requires_the_data() {
+        let svc = PolicyEvaluationLogServiceImpl { state: state_bare() };
+        let err = svc
+            .create(Request::new(CreatePolicyEvaluationLogRequest { data: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "invalid parameter");
+
+        let state = Script::new().q([log_row(3)]).state();
+        let svc = PolicyEvaluationLogServiceImpl {
+            state: Arc::clone(&state),
+        };
+        svc.create(Request::new(CreatePolicyEvaluationLogRequest {
+            data: Some(permv1::PolicyEvaluationLog {
+                user_id: Some(7),
+                permission_id: Some(9),
+                result: Some(false),
+                ..Default::default()
+            }),
+        }))
+        .await
+        .unwrap();
+        let log = sql_log(&state.db);
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0]
+                .starts_with("INSERT INTO \"sys_policy_evaluation_logs\""),
+            "{}",
+            log[0]
+        );
+        // A failing append surfaces as Internal.
+        let svc = PolicyEvaluationLogServiceImpl { state: state_bare() };
+        let err = svc
+            .create(Request::new(CreatePolicyEvaluationLogRequest {
+                data: Some(permv1::PolicyEvaluationLog::default()),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}
