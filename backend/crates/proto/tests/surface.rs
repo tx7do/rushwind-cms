@@ -4,8 +4,8 @@
 //! params.
 
 use proto::proto::pagination::paging_request::FilteringType;
-use proto::proto::pagination::Sorting;
 use proto::proto::pagination::PagingRequest;
+use proto::proto::pagination::Sorting;
 use rushwind_storage_seaorm_support::paging::PagingInput as _;
 
 #[test]
@@ -50,7 +50,10 @@ fn error_tables_anchor_the_known_reasons() {
     use proto::tables::error_status;
     assert_eq!(error_status("admin.service.v1", "NOT_FOUND"), Some(404));
     assert_eq!(error_status("admin.service.v1", "UNAUTHORIZED"), Some(401));
-    assert_eq!(error_status("admin.service.v1", "CAPTCHA_REQUIRED"), Some(400));
+    assert_eq!(
+        error_status("admin.service.v1", "CAPTCHA_REQUIRED"),
+        Some(400)
+    );
     assert_eq!(error_status("app.service.v1", "NOT_FOUND"), Some(404));
     // The Unknown contract: an unknown pair answers None — callers
     // collapse it onto (500, "").
@@ -87,7 +90,10 @@ fn the_generated_paging_request_maps_onto_the_pipeline_params() {
     };
     let params = req.paging_params();
     assert_eq!(params.query.as_deref(), Some(r#"{"username":"a"}"#));
-    assert_eq!(params.order_by.as_deref(), Some(r#"["-createdAt","username"]"#));
+    assert_eq!(
+        params.order_by.as_deref(),
+        Some(r#"["-createdAt","username"]"#)
+    );
     assert_eq!(params.sorting.len(), 2, "the empty field drops");
     assert_eq!(params.sorting[0].field, "name");
     assert!(params.sorting[0].desc);
@@ -120,7 +126,10 @@ fn the_auth_free_union_is_well_formed() {
     let mut seen = std::collections::BTreeSet::new();
     for (service, method) in proto::AUTH_FREE {
         assert!(!service.is_empty() && !method.is_empty());
-        assert!(seen.insert((service, method)), "duplicate {service}.{method}");
+        assert!(
+            seen.insert((service, method)),
+            "duplicate {service}.{method}"
+        );
     }
     assert!(proto::AUTH_FREE.len() >= 20);
 }

@@ -103,7 +103,9 @@ mod tests {
             (err.code(), err.message()),
             (tonic::Code::NotFound, "permission groups not found")
         );
-        let err = permission_groups_by_id(&state_bare().db, 1).await.unwrap_err();
+        let err = permission_groups_by_id(&state_bare().db, 1)
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
     }
 
@@ -141,7 +143,9 @@ mod tests {
         let state = Script::new().exec(1).state();
         delete_permission_groups(&state.db, 1).await.unwrap();
         assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_permission_groups\""));
-        let err = delete_permission_groups(&state_bare().db, 1).await.unwrap_err();
+        let err = delete_permission_groups(&state_bare().db, 1)
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
     }
 

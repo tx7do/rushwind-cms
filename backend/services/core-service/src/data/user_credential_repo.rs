@@ -791,9 +791,12 @@ mod coverage_tests {
 
     #[tokio::test]
     async fn update_requires_the_data_and_follows_the_allow_missing_switch() {
-        let err = update(&state_bare().db, authv1::UpdateUserCredentialRequest::default())
-            .await
-            .unwrap_err();
+        let err = update(
+            &state_bare().db,
+            authv1::UpdateUserCredentialRequest::default(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             (err.code(), err.message()),
             (tonic::Code::InvalidArgument, "invalid request")

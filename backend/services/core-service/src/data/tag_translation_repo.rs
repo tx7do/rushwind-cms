@@ -183,8 +183,8 @@ pub(crate) async fn delete_tag_translation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{count_row, sql_log, state_bare, Script};
     use crate::test_support::tag_translation;
+    use crate::test_support::{count_row, sql_log, state_bare, Script};
 
     fn fields(lang: &str) -> NamedTranslationFields {
         NamedTranslationFields {

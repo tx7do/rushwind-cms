@@ -62,13 +62,12 @@ mod tests {
     #[tokio::test]
     async fn assign_permission_menus_inserts_one_row_per_menu() {
         let row = || {
-            std::collections::BTreeMap::from([(
-                "id".to_string(),
-                sea_orm::Value::BigInt(Some(1)),
-            )])
+            std::collections::BTreeMap::from([("id".to_string(), sea_orm::Value::BigInt(Some(1)))])
         };
         let state = Script::new().q([row()]).q([row()]).state();
-        assign_permission_menus(&state.db, 7, &[11, 12]).await.unwrap();
+        assign_permission_menus(&state.db, 7, &[11, 12])
+            .await
+            .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 2);
         assert!(
@@ -82,20 +81,21 @@ mod tests {
         assign_permission_menus(&state.db, 7, &[]).await.unwrap();
         assert!(sql_log(&state.db).is_empty());
         // The second insert failing surfaces as Internal.
-        let err = assign_permission_menus(&state_bare().db, 7, &[11]).await.unwrap_err();
+        let err = assign_permission_menus(&state_bare().db, 7, &[11])
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
     }
 
     #[tokio::test]
     async fn replace_permission_menus_clears_then_re_inserts() {
         let row = || {
-            std::collections::BTreeMap::from([(
-                "id".to_string(),
-                sea_orm::Value::BigInt(Some(1)),
-            )])
+            std::collections::BTreeMap::from([("id".to_string(), sea_orm::Value::BigInt(Some(1)))])
         };
         let state = Script::new().exec(2).q([row()]).q([row()]).state();
-        replace_permission_menus(&state.db, 7, &[13, 14]).await.unwrap();
+        replace_permission_menus(&state.db, 7, &[13, 14])
+            .await
+            .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 3);
         assert!(

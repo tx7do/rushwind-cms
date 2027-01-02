@@ -529,7 +529,10 @@ mod tests {
 
         // The boards failing answers Internal.
         let svc = StatsService {
-            state: Script::new().q([totals_row(1, 1, 1)]).q_err(db_err()).state(),
+            state: Script::new()
+                .q([totals_row(1, 1, 1)])
+                .q_err(db_err())
+                .state(),
         };
         let err = svc
             .get_interaction_stats(Request::new(statsv1::GetInteractionStatsRequest {
@@ -543,7 +546,10 @@ mod tests {
     #[tokio::test]
     async fn get_login_activity_splits_the_daily_buckets() {
         let state = Script::new()
-            .q([activity_row("2027-01-01", 5, 2, 3), activity_row("2027-01-02", 1, 0, 1)])
+            .q([
+                activity_row("2027-01-01", 5, 2, 3),
+                activity_row("2027-01-02", 1, 0, 1),
+            ])
             .state();
         let svc = StatsService {
             state: Arc::clone(&state),

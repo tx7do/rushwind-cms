@@ -942,11 +942,7 @@ mod coverage_tests {
         .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 8); // BEGIN + 6 statements + COMMIT
-        assert!(
-            log[1].starts_with("SELECT"),
-            "{}",
-            log[1]
-        );
+        assert!(log[1].starts_with("SELECT"), "{}", log[1]);
         assert!(
             log[2].starts_with("DELETE FROM \"field_definition_translations\""),
             "{}",
@@ -962,11 +958,7 @@ mod coverage_tests {
             "{}",
             log[4]
         );
-        assert!(
-            log[5].starts_with("SELECT"),
-            "{}",
-            log[5]
-        );
+        assert!(log[5].starts_with("SELECT"), "{}", log[5]);
         assert!(
             log[6].starts_with("DELETE FROM \"content_models\""),
             "{}",

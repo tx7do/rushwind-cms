@@ -393,8 +393,8 @@ mod tests {
     use contentv1::page_service_server::PageService as _;
     use contentv1::{
         CreatePageRequest, CreatePageTranslationRequest, DeletePageRequest,
-        DeletePageTranslationRequest, GetPageRequest, PageTranslation, PageTranslationExistsRequest,
-        UpdatePageRequest, UpdatePageTranslationRequest,
+        DeletePageTranslationRequest, GetPageRequest, PageTranslation,
+        PageTranslationExistsRequest, UpdatePageRequest, UpdatePageTranslationRequest,
     };
     use proto::proto::pagination::PagingRequest;
 
@@ -461,7 +461,11 @@ mod tests {
                 .q([page_translation(1, 5)])
                 .state(),
         );
-        let got = svc.get(req(Some(QueryBy::Id(5)))).await.unwrap().into_inner();
+        let got = svc
+            .get(req(Some(QueryBy::Id(5))))
+            .await
+            .unwrap()
+            .into_inner();
         assert_eq!(got.id, Some(5));
         assert_eq!(got.translations[0].title.as_deref(), Some("关于"));
 
@@ -640,12 +644,13 @@ mod tests {
             .into_inner();
         assert!(!resp.exists);
         let svc = svc_of(&Script::new().q([count_row(1)]).state());
-        assert!(svc
-            .translation_exists(Request::new(PageTranslationExistsRequest::default()))
-            .await
-            .unwrap()
-            .into_inner()
-            .exists);
+        assert!(
+            svc.translation_exists(Request::new(PageTranslationExistsRequest::default()))
+                .await
+                .unwrap()
+                .into_inner()
+                .exists
+        );
 
         // get: a hit maps; a miss answers the empty message (a slug query
         // degrades to id 0).
@@ -752,10 +757,7 @@ mod tests {
         // Missing translation without the switch: not found; with it: an
         // insert.
         let svc = svc_of(&Script::new().q([count_row(0)]).state());
-        let err = svc
-            .update_translation(update(false))
-            .await
-            .unwrap_err();
+        let err = svc.update_translation(update(false)).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
         let svc = svc_of(
             &Script::new()
@@ -785,10 +787,7 @@ mod tests {
         assert_eq!(got.id, Some(3));
         assert!(sql_log(&state.db)[2].starts_with("UPDATE \"page_translations\""));
         let svc = svc_of(&Script::new().q([count_row(1)]).none().state());
-        let err = svc
-            .update_translation(update(false))
-            .await
-            .unwrap_err();
+        let err = svc.update_translation(update(false)).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
     }
 

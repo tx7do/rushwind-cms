@@ -164,7 +164,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_macro_list_face_pages_and_maps() {
-        let state = Script::new().q([crate::test_support::count_row(1)]).q([row(1)]).state();
+        let state = Script::new()
+            .q([crate::test_support::count_row(1)])
+            .q([row(1)])
+            .state();
         let svc = ApiAuditLogServiceProbe {
             state: Arc::clone(&state),
         };
@@ -202,7 +205,10 @@ mod tests {
         let svc = ApiAuditLogServiceProbe {
             state: Script::new().q([row(2)]).state(),
         };
-        let got = svc.get(req(Some(auditv1::get_api_audit_log_request::QueryBy::Id(2))))
+        let got = svc
+            .get(req(Some(auditv1::get_api_audit_log_request::QueryBy::Id(
+                2,
+            ))))
             .await
             .unwrap()
             .into_inner();
@@ -221,7 +227,9 @@ mod tests {
             state: Script::new().none().state(),
         };
         let err = svc
-            .get(req(Some(auditv1::get_api_audit_log_request::QueryBy::Id(9))))
+            .get(req(Some(auditv1::get_api_audit_log_request::QueryBy::Id(
+                9,
+            ))))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
@@ -233,7 +241,9 @@ mod tests {
             state: state_bare(),
         };
         let err = svc
-            .create(Request::new(auditv1::CreateApiAuditLogRequest { data: None }))
+            .create(Request::new(auditv1::CreateApiAuditLogRequest {
+                data: None,
+            }))
             .await
             .unwrap_err();
         assert_eq!(err.message(), "data required");
@@ -249,6 +259,10 @@ mod tests {
         .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 1);
-        assert!(log[0].starts_with("INSERT INTO \"sys_api_audit_logs\""), "{}", log[0]);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_api_audit_logs\""),
+            "{}",
+            log[0]
+        );
     }
 }

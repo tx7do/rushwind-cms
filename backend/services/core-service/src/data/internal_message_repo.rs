@@ -78,7 +78,9 @@ mod tests {
             (err.code(), err.message()),
             (tonic::Code::NotFound, "internal messages not found")
         );
-        let err = internal_messages_by_id(&state_bare().db, 1).await.unwrap_err();
+        let err = internal_messages_by_id(&state_bare().db, 1)
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
     }
 
@@ -116,7 +118,9 @@ mod tests {
         let state = Script::new().exec(1).state();
         delete_internal_messages(&state.db, 1).await.unwrap();
         assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"internal_messages\""));
-        let err = delete_internal_messages(&state_bare().db, 1).await.unwrap_err();
+        let err = delete_internal_messages(&state_bare().db, 1)
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
     }
 }

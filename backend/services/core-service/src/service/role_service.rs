@@ -886,7 +886,6 @@ mod tests {
 mod coverage_tests {
     use super::*;
     use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
-    use store::entities::sys_role_metadata;
     use permissionv1::delete_role_request::QueryBy as DeleteBy;
     use permissionv1::get_role_request::QueryBy as GetBy;
     use permissionv1::list_permission_ids_request::QueryBy as PermsBy;
@@ -899,6 +898,7 @@ mod coverage_tests {
         UpdateRoleRequest,
     };
     use proto::proto::pagination::PagingRequest;
+    use store::entities::sys_role_metadata;
 
     // ── the fixtures ──────────────────────────────────────────────────
 
@@ -2248,7 +2248,12 @@ mod coverage_tests {
         let role_ = || user_().q([role(11, 3, None)]);
         let err = svc_of(
             &role_()
-                .q([metadata(11, Some(true), Some("AUTO"), Some("tenant:manager"))])
+                .q([metadata(
+                    11,
+                    Some(true),
+                    Some("AUTO"),
+                    Some("tenant:manager"),
+                )])
                 .state(),
         )
         .assign_roles_to_user(req(7, vec![11]))
@@ -2263,7 +2268,12 @@ mod coverage_tests {
         );
         let err = svc_of(
             &role_()
-                .q([metadata(11, Some(false), Some("BLOCKED"), Some("tenant:manager"))])
+                .q([metadata(
+                    11,
+                    Some(false),
+                    Some("BLOCKED"),
+                    Some("tenant:manager"),
+                )])
                 .state(),
         )
         .assign_roles_to_user(req(7, vec![11]))
@@ -2272,7 +2282,12 @@ mod coverage_tests {
         assert_eq!(err.message(), "blocked-sync role cannot be assigned");
         let err = svc_of(
             &role_()
-                .q([metadata(11, Some(false), Some("AUTO"), Some("platform:admin"))])
+                .q([metadata(
+                    11,
+                    Some(false),
+                    Some("AUTO"),
+                    Some("platform:admin"),
+                )])
                 .state(),
         )
         .assign_roles_to_user(req(7, vec![11]))

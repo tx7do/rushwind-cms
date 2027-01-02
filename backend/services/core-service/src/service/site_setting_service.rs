@@ -218,7 +218,10 @@ mod tests {
         assert!(p.is_required.unwrap());
         assert_eq!(
             p.options,
-            HashMap::from([("zh-CN".to_string(), "中文".to_string()), ("en".into(), "English".into())])
+            HashMap::from([
+                ("zh-CN".to_string(), "中文".to_string()),
+                ("en".into(), "English".into())
+            ])
         );
         // Absent or malformed options read as empty — never a failure.
         for options in [

@@ -348,7 +348,9 @@ mod tests {
         .unwrap();
         let rows = field_definitions_of(&state.db, 7).await.unwrap();
         assert_eq!(rows.len(), 2);
-        let trs = field_definition_translations_of(&state.db, 1).await.unwrap();
+        let trs = field_definition_translations_of(&state.db, 1)
+            .await
+            .unwrap();
         assert_eq!(trs.len(), 2);
         // The lists read their own tables.
         let log = sql_log(&state.db);

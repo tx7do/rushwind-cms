@@ -269,13 +269,13 @@ mod tests {
         let svc = DictTypeService {
             state: Arc::clone(&state),
         };
-        svc.get(req(Some(GetBy::Code("t3".into()))))
-            .await
-            .unwrap();
+        svc.get(req(Some(GetBy::Code("t3".into())))).await.unwrap();
         let log = sql_log(&state.db);
         assert!(log[0].contains(r#""type_code""#), "{}", log[0]);
 
-        let svc = DictTypeService { state: state_bare() };
+        let svc = DictTypeService {
+            state: state_bare(),
+        };
         let err = svc.get(req(None)).await.unwrap_err();
         assert_eq!(
             (err.code(), err.message()),
@@ -290,7 +290,9 @@ mod tests {
 
     #[tokio::test]
     async fn create_inserts_and_requires_the_data() {
-        let svc = DictTypeService { state: state_bare() };
+        let svc = DictTypeService {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreateDictTypeRequest { data: None }))
             .await
@@ -301,19 +303,21 @@ mod tests {
         let svc = DictTypeService {
             state: Arc::clone(&state),
         };
-        svc.create(Request::new(CreateDictTypeRequest {
-            data: dt_data(),
-        }))
-        .await
-        .unwrap();
+        svc.create(Request::new(CreateDictTypeRequest { data: dt_data() }))
+            .await
+            .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 1);
-        assert!(log[0].starts_with("INSERT INTO \"sys_dict_types\""), "{}", log[0]);
-        let svc = DictTypeService { state: state_bare() };
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_dict_types\""),
+            "{}",
+            log[0]
+        );
+        let svc = DictTypeService {
+            state: state_bare(),
+        };
         let err = svc
-            .create(Request::new(CreateDictTypeRequest {
-                data: dt_data(),
-            }))
+            .create(Request::new(CreateDictTypeRequest { data: dt_data() }))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
@@ -340,7 +344,11 @@ mod tests {
         .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 2);
-        assert!(log[1].starts_with("UPDATE \"sys_dict_types\""), "{}", log[1]);
+        assert!(
+            log[1].starts_with("UPDATE \"sys_dict_types\""),
+            "{}",
+            log[1]
+        );
         assert!(log[1].contains("\"type_code\""), "{}", log[1]);
 
         // A missing row is not found.
@@ -364,14 +372,14 @@ mod tests {
         let svc = DictTypeService {
             state: Arc::clone(&state),
         };
-        svc.delete(Request::new(DeleteDictTypeRequest {
-            ids: vec![1, 2],
-        }))
-        .await
-        .unwrap();
+        svc.delete(Request::new(DeleteDictTypeRequest { ids: vec![1, 2] }))
+            .await
+            .unwrap();
         assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_dict_types\""));
         // The statement failing surfaces as Internal.
-        let svc = DictTypeService { state: state_bare() };
+        let svc = DictTypeService {
+            state: state_bare(),
+        };
         let err = svc
             .delete(Request::new(DeleteDictTypeRequest { ids: vec![1] }))
             .await

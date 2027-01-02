@@ -464,13 +464,13 @@ mod tests {
 mod coverage_tests {
     use super::*;
     use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
-    use proto::proto::pagination::PagingRequest;
     use proto::proto::internal_message::service::v1::internal_message_service_server::InternalMessageService as _;
     use proto::proto::internal_message::service::v1::{
         CreateInternalMessageRequest, DeleteInternalMessageRequest, GetInternalMessageRequest,
         InternalMessage as MessageData, RevokeMessageRequest, SendMessageRequest,
         UpdateInternalMessageRequest,
     };
+    use proto::proto::pagination::PagingRequest;
     use std::sync::Arc;
 
     fn msg_row(id: i64, category: Option<i64>) -> internal_messages::Model {
@@ -594,7 +594,10 @@ mod coverage_tests {
 
         // No category ids: no extra load. The load failing is folded onto
         // absent names (the best-effort bind).
-        let state = Script::new().q([count_row(1)]).q([msg_row(2, None)]).state();
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([msg_row(2, None)])
+            .state();
         let svc = InternalMessageService {
             state: Arc::clone(&state),
         };
@@ -639,23 +642,33 @@ mod coverage_tests {
             })
         };
         let svc = InternalMessageService {
-            state: Script::new().q([msg_row(1, Some(3))]).q([cat_row(3)]).state(),
+            state: Script::new()
+                .q([msg_row(1, Some(3))])
+                .q([cat_row(3)])
+                .state(),
         };
-        let got = svc.get_message(req(Some(imv1::get_internal_message_request::QueryBy::Id(1))))
+        let got = svc
+            .get_message(req(Some(imv1::get_internal_message_request::QueryBy::Id(
+                1,
+            ))))
             .await
             .unwrap()
             .into_inner();
         assert_eq!(got.id, Some(1));
         assert_eq!(got.category_name.as_deref(), Some("分类3"));
 
-        let svc = InternalMessageService { state: state_bare() };
+        let svc = InternalMessageService {
+            state: state_bare(),
+        };
         let err = svc.get_message(req(None)).await.unwrap_err();
         assert_eq!(err.message(), "query_by required");
         let svc = InternalMessageService {
             state: Script::new().none().state(),
         };
         let err = svc
-            .get_message(req(Some(imv1::get_internal_message_request::QueryBy::Id(9))))
+            .get_message(req(Some(imv1::get_internal_message_request::QueryBy::Id(
+                9,
+            ))))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
@@ -663,7 +676,9 @@ mod coverage_tests {
 
     #[tokio::test]
     async fn create_message_inserts_the_row() {
-        let svc = InternalMessageService { state: state_bare() };
+        let svc = InternalMessageService {
+            state: state_bare(),
+        };
         let err = svc
             .create_message(Request::new(CreateInternalMessageRequest { data: None }))
             .await
@@ -695,7 +710,9 @@ mod coverage_tests {
             "{}",
             log[0]
         );
-        let svc = InternalMessageService { state: state_bare() };
+        let svc = InternalMessageService {
+            state: state_bare(),
+        };
         let err = svc
             .create_message(Request::new(CreateInternalMessageRequest {
                 data: Some(MessageData::default()),
@@ -707,7 +724,9 @@ mod coverage_tests {
 
     #[tokio::test]
     async fn update_message_follows_allow_missing_and_the_tenant_scope() {
-        let svc = InternalMessageService { state: state_bare() };
+        let svc = InternalMessageService {
+            state: state_bare(),
+        };
         let err = svc
             .update_message(Request::new(UpdateInternalMessageRequest {
                 id: 1,
@@ -736,7 +755,11 @@ mod coverage_tests {
         .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 2);
-        assert!(log[1].starts_with("INSERT INTO \"internal_messages\""), "{}", log[1]);
+        assert!(
+            log[1].starts_with("INSERT INTO \"internal_messages\""),
+            "{}",
+            log[1]
+        );
 
         // Missing without the switch: the silent no-op.
         let state = Script::new().none().state();
@@ -771,7 +794,10 @@ mod coverage_tests {
         assert_eq!(sql_log(&state.db).len(), 1);
 
         // The happy path patches and stamps the operator.
-        let state = Script::new().q([msg_row(1, None)]).q([msg_row(1, None)]).state();
+        let state = Script::new()
+            .q([msg_row(1, None)])
+            .q([msg_row(1, None)])
+            .state();
         let svc = InternalMessageService {
             state: Arc::clone(&state),
         };
@@ -799,7 +825,9 @@ mod coverage_tests {
 
     #[tokio::test]
     async fn delete_message_cascades_the_recipients_in_one_transaction() {
-        let svc = InternalMessageService { state: state_bare() };
+        let svc = InternalMessageService {
+            state: state_bare(),
+        };
         let err = svc
             .delete_message(Request::new(DeleteInternalMessageRequest::default()))
             .await
@@ -838,7 +866,9 @@ mod coverage_tests {
         assert_eq!(log[3], "COMMIT");
 
         // The first delete failing surfaces as Internal.
-        let svc = InternalMessageService { state: state_bare() };
+        let svc = InternalMessageService {
+            state: state_bare(),
+        };
         let err = svc
             .delete_message(Request::new(DeleteInternalMessageRequest {
                 query_by: Some(imv1::delete_internal_message_request::QueryBy::Id(4)),
@@ -851,7 +881,9 @@ mod coverage_tests {
     #[tokio::test]
     async fn send_message_fans_out_and_stamps_the_sse_payload() {
         // The operator identity is mandatory.
-        let svc = InternalMessageService { state: state_bare() };
+        let svc = InternalMessageService {
+            state: state_bare(),
+        };
         let err = svc
             .send_message(Request::new(SendMessageRequest {
                 target_user_ids: vec![7],
@@ -862,7 +894,9 @@ mod coverage_tests {
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
 
         // No recipients and no broadcast: refused before any write.
-        let svc = InternalMessageService { state: state_bare() };
+        let svc = InternalMessageService {
+            state: state_bare(),
+        };
         let err = svc
             .send_message(authed(SendMessageRequest::default()))
             .await
@@ -886,7 +920,7 @@ mod coverage_tests {
             }))
             .await
             .unwrap();
-        assert_eq!(resp.metadata().get("x-sse-payload").is_some(), true);
+        assert!(resp.metadata().get("x-sse-payload").is_some());
         assert_eq!(resp.into_inner().message_id, 11);
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 2);
@@ -922,7 +956,9 @@ mod coverage_tests {
         assert_eq!(sql_log(&state.db).len(), 4);
 
         // The message insert failing surfaces as Internal.
-        let svc = InternalMessageService { state: state_bare() };
+        let svc = InternalMessageService {
+            state: state_bare(),
+        };
         let err = svc
             .send_message(authed(SendMessageRequest {
                 target_user_ids: vec![7],
@@ -936,7 +972,9 @@ mod coverage_tests {
     #[tokio::test]
     async fn revoke_message_guards_the_sender() {
         // The operator identity is mandatory.
-        let svc = InternalMessageService { state: state_bare() };
+        let svc = InternalMessageService {
+            state: state_bare(),
+        };
         let err = svc
             .revoke_message(Request::new(RevokeMessageRequest {
                 message_id: 1,

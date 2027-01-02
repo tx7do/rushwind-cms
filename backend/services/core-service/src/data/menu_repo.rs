@@ -109,7 +109,9 @@ mod tests {
         .unwrap();
         assert_eq!(got.id, 2);
         assert!(sql_log(&state.db)[0].starts_with("INSERT INTO \"sys_menus\""));
-        let err = insert_menus(&state_bare().db, Default::default()).await.unwrap_err();
+        let err = insert_menus(&state_bare().db, Default::default())
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
 
         let mut ret = menu(3);

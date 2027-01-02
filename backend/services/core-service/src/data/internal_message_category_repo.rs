@@ -96,14 +96,21 @@ mod tests {
     #[tokio::test]
     async fn internal_message_categories_by_id_hits_misses_and_fails() {
         let state = Script::new().q([cat(1, None)]).state();
-        let got = internal_message_categories_by_id(&state.db, 1).await.unwrap();
+        let got = internal_message_categories_by_id(&state.db, 1)
+            .await
+            .unwrap();
         assert_eq!(got.id, 1);
 
         let state = Script::new().none().state();
-        let err = internal_message_categories_by_id(&state.db, 9).await.unwrap_err();
+        let err = internal_message_categories_by_id(&state.db, 9)
+            .await
+            .unwrap_err();
         assert_eq!(
             (err.code(), err.message()),
-            (tonic::Code::NotFound, "internal message categories not found")
+            (
+                tonic::Code::NotFound,
+                "internal message categories not found"
+            )
         );
         let err = internal_message_categories_by_id(&state_bare().db, 1)
             .await
@@ -124,10 +131,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(got.id, 2);
-        assert!(
-            sql_log(&state.db)[0]
-                .starts_with("INSERT INTO \"internal_message_categories\"")
-        );
+        assert!(sql_log(&state.db)[0].starts_with("INSERT INTO \"internal_message_categories\""));
         let err = insert_internal_message_categories(&state_bare().db, Default::default())
             .await
             .unwrap_err();
@@ -138,21 +142,20 @@ mod tests {
         let state = Script::new().q([ret]).state();
         let mut a: internal_message_categories::ActiveModel = cat(3, None).into();
         a.name = sea_orm::Set(Some("新".into()));
-        let got = update_internal_message_categories(&state.db, a).await.unwrap();
+        let got = update_internal_message_categories(&state.db, a)
+            .await
+            .unwrap();
         assert_eq!(got.name.as_deref(), Some("新"));
-        assert!(
-            sql_log(&state.db)[0].starts_with("UPDATE \"internal_message_categories\"")
-        );
+        assert!(sql_log(&state.db)[0].starts_with("UPDATE \"internal_message_categories\""));
     }
 
     #[tokio::test]
     async fn delete_internal_message_categories_sweeps_one_row() {
         let state = Script::new().exec(1).state();
-        delete_internal_message_categories(&state.db, 1).await.unwrap();
-        assert!(
-            sql_log(&state.db)[0]
-                .starts_with("DELETE FROM \"internal_message_categories\"")
-        );
+        delete_internal_message_categories(&state.db, 1)
+            .await
+            .unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"internal_message_categories\""));
         let err = delete_internal_message_categories(&state_bare().db, 1)
             .await
             .unwrap_err();
@@ -167,7 +170,9 @@ mod tests {
             .q([cat(2, Some(1)), cat(3, Some(1))])
             .none()
             .state();
-        let got = internal_message_category_descendant_ids(&state.db, 1).await.unwrap();
+        let got = internal_message_category_descendant_ids(&state.db, 1)
+            .await
+            .unwrap();
         assert_eq!(got, [2, 3]);
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 2);
@@ -179,7 +184,9 @@ mod tests {
             .q([cat(3, Some(2)), cat(4, Some(2))])
             .none()
             .state();
-        let got = internal_message_category_descendant_ids(&state.db, 1).await.unwrap();
+        let got = internal_message_category_descendant_ids(&state.db, 1)
+            .await
+            .unwrap();
         assert_eq!(got, [2, 3, 4]);
 
         // A row pointing back at the root never re-enters the frontier.
@@ -187,12 +194,16 @@ mod tests {
             .q([cat(2, Some(1)), cat(1, Some(2))])
             .none()
             .state();
-        let got = internal_message_category_descendant_ids(&state.db, 1).await.unwrap();
+        let got = internal_message_category_descendant_ids(&state.db, 1)
+            .await
+            .unwrap();
         assert_eq!(got, [2]);
 
         // A leaf root has no descendants (a single empty query).
         let state = Script::new().none().state();
-        let got = internal_message_category_descendant_ids(&state.db, 9).await.unwrap();
+        let got = internal_message_category_descendant_ids(&state.db, 9)
+            .await
+            .unwrap();
         assert!(got.is_empty());
 
         // The walk failing surfaces as Internal.

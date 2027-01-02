@@ -450,7 +450,6 @@ impl identityv1::tenant_service_server::TenantService for TenantService {
 mod tests {
     use super::*;
     use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
-    use store::entities::sys_user_credentials;
     use identityv1::delete_tenant_request::QueryBy as DeleteBy;
     use identityv1::get_tenant_request::QueryBy as GetBy;
     use identityv1::tenant_service_server::TenantService as _;
@@ -459,6 +458,7 @@ mod tests {
         GetTenantRequest, ResolveTenantByDomainRequest, TenantExistsRequest, UpdateTenantRequest,
     };
     use proto::proto::pagination::PagingRequest;
+    use store::entities::sys_user_credentials;
 
     // ── the fixtures ──────────────────────────────────────────────────
 
@@ -1047,7 +1047,6 @@ mod tests {
                 password: "s3cret".into(),
                 // The payload's operator id is never trusted.
                 operator_user_id: Some(999),
-                ..Default::default()
             });
             request
                 .metadata_mut()

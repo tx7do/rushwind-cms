@@ -149,7 +149,9 @@ mod tests {
     #[tokio::test]
     async fn apis_by_operation_answers_the_optional_hit() {
         let state = Script::new().q([api(4)]).state();
-        let got = apis_by_operation(&state.db, "core.task.api4").await.unwrap();
+        let got = apis_by_operation(&state.db, "core.task.api4")
+            .await
+            .unwrap();
         assert_eq!(got.map(|r| r.id), Some(4));
         assert!(sql_log(&state.db)[0].contains("\"operation\""));
 
@@ -166,7 +168,9 @@ mod tests {
         let got = apis_enabled_by_operation(&state.db).await.unwrap();
         assert_eq!(got.len(), 2);
         assert!(sql_log(&state.db)[0].contains("sys_apis"));
-        let err = apis_enabled_by_operation(&state_bare().db).await.unwrap_err();
+        let err = apis_enabled_by_operation(&state_bare().db)
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
     }
 }

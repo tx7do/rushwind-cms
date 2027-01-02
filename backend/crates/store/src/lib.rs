@@ -111,11 +111,7 @@ mod coverage_tests {
         // The probe, then at least one statement of each script in order.
         assert!(statements.len() > 10, "{} statements", statements.len());
         let joined = statements.join("\n");
-        for marker in [
-            "CREATE TABLE",
-            "INSERT INTO",
-            "sys_menus",
-        ] {
+        for marker in ["CREATE TABLE", "INSERT INTO", "sys_menus"] {
             assert!(joined.contains(marker), "{marker} must ride the bootstrap");
         }
     }

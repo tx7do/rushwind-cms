@@ -275,9 +275,7 @@ mod tests {
 
         // The hit rides the type_id column.
         let state = Script::new()
-            .q([sys_dict_types::Model {
-                ..dt_fixture(5)
-            }])
+            .q([sys_dict_types::Model { ..dt_fixture(5) }])
             .q([de_row(1, 5), de_row(2, 5)])
             .state();
         let svc = DictEntryService {
@@ -298,11 +296,10 @@ mod tests {
         assert!(log[1].contains("\"type_id\""), "{}", log[1]);
         // The entries query failing answers Internal.
         let svc = DictEntryService {
-            state: Script::new().q([sys_dict_types::Model {
-                ..dt_fixture(5)
-            }])
-            .q_err(db_err())
-            .state(),
+            state: Script::new()
+                .q([sys_dict_types::Model { ..dt_fixture(5) }])
+                .q_err(db_err())
+                .state(),
         };
         let err = svc
             .list_by_type_code(Request::new(ListDictEntryByTypeCodeRequest {
@@ -333,7 +330,9 @@ mod tests {
 
     #[tokio::test]
     async fn create_inserts_and_requires_the_data() {
-        let svc = DictEntryService { state: state_bare() };
+        let svc = DictEntryService {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreateDictEntryRequest { data: None }))
             .await
@@ -344,11 +343,9 @@ mod tests {
         let svc = DictEntryService {
             state: Arc::clone(&state),
         };
-        svc.create(Request::new(CreateDictEntryRequest {
-            data: de_data(),
-        }))
-        .await
-        .unwrap();
+        svc.create(Request::new(CreateDictEntryRequest { data: de_data() }))
+            .await
+            .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 1);
         assert!(
@@ -356,11 +353,11 @@ mod tests {
             "{}",
             log[0]
         );
-        let svc = DictEntryService { state: state_bare() };
+        let svc = DictEntryService {
+            state: state_bare(),
+        };
         let err = svc
-            .create(Request::new(CreateDictEntryRequest {
-                data: de_data(),
-            }))
+            .create(Request::new(CreateDictEntryRequest { data: de_data() }))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
@@ -387,7 +384,11 @@ mod tests {
         .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 2);
-        assert!(log[1].starts_with("UPDATE \"sys_dict_entries\""), "{}", log[1]);
+        assert!(
+            log[1].starts_with("UPDATE \"sys_dict_entries\""),
+            "{}",
+            log[1]
+        );
         assert!(log[1].contains("\"entry_value\""), "{}", log[1]);
 
         // A missing row is not found.
@@ -411,13 +412,13 @@ mod tests {
         let svc = DictEntryService {
             state: Arc::clone(&state),
         };
-        svc.delete(Request::new(DeleteDictEntryRequest {
-            ids: vec![1, 2],
-        }))
-        .await
-        .unwrap();
+        svc.delete(Request::new(DeleteDictEntryRequest { ids: vec![1, 2] }))
+            .await
+            .unwrap();
         assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_dict_entries\""));
-        let svc = DictEntryService { state: state_bare() };
+        let svc = DictEntryService {
+            state: state_bare(),
+        };
         let err = svc
             .delete(Request::new(DeleteDictEntryRequest { ids: vec![1] }))
             .await

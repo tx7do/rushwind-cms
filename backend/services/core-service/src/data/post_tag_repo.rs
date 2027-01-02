@@ -28,7 +28,11 @@ mod tests {
         link_post_tag(&state.db, 5, 9).await.unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 1);
-        assert!(log[0].starts_with("INSERT INTO \"post_tags\""), "{}", log[0]);
+        assert!(
+            log[0].starts_with("INSERT INTO \"post_tags\""),
+            "{}",
+            log[0]
+        );
         // A failing insert surfaces as Internal.
         let err = link_post_tag(&Script::new().state().db, 5, 9)
             .await

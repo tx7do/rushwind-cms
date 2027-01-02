@@ -724,8 +724,7 @@ fn alt_match_len(word: &str, pos: usize, alt: &Alt, mode: CaseMode) -> Option<us
                 CaseMode::Upper => rest.starts_with(&(*lit).to_ascii_uppercase()),
                 CaseMode::Exact => rest.starts_with(lit),
                 CaseMode::Fold => {
-                    rest.is_char_boundary(lit.len())
-                        && rest[..lit.len()].eq_ignore_ascii_case(lit)
+                    rest.is_char_boundary(lit.len()) && rest[..lit.len()].eq_ignore_ascii_case(lit)
                 }
             };
             hit.then_some(lit.len())
@@ -2209,8 +2208,8 @@ mod coverage_tests {
         assert_eq!(ints_of(&values[17]), [0, 201, 12]);
         assert_eq!(ints_of(&values[18]), [0, 202, 14]);
         // The stale code goes with every derived binding and grant.
-        for i in 20..=23 {
-            assert_eq!(ints_of(&values[i]), [99], "statement {i}");
+        for (i, v) in values[20..=23].iter().enumerate() {
+            assert_eq!(ints_of(v), [99], "statement {}", i + 20);
         }
     }
 

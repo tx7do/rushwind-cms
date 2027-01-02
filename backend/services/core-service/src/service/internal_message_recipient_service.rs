@@ -318,7 +318,10 @@ mod coverage_tests {
 
     #[tokio::test]
     async fn list_maps_the_paged_rows_and_their_total() {
-        let state = Script::new().q([count_row(1)]).q([rcpt_row(1, Some(5), 7)]).state();
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([rcpt_row(1, Some(5), 7)])
+            .state();
         let svc = InternalMessageRecipientService {
             state: Arc::clone(&state),
         };
@@ -358,20 +361,26 @@ mod coverage_tests {
             state: Script::new().q([rcpt_row(2, Some(5), 7)]).state(),
         };
         let got = svc
-            .get(req(Some(imv1::get_internal_message_recipient_request::QueryBy::Id(2))))
+            .get(req(Some(
+                imv1::get_internal_message_recipient_request::QueryBy::Id(2),
+            )))
             .await
             .unwrap()
             .into_inner();
         assert_eq!(got.id, Some(2));
 
-        let svc = InternalMessageRecipientService { state: state_bare() };
+        let svc = InternalMessageRecipientService {
+            state: state_bare(),
+        };
         let err = svc.get(req(None)).await.unwrap_err();
         assert_eq!(err.message(), "query_by required");
         let svc = InternalMessageRecipientService {
             state: Script::new().none().state(),
         };
         let err = svc
-            .get(req(Some(imv1::get_internal_message_recipient_request::QueryBy::Id(9))))
+            .get(req(Some(
+                imv1::get_internal_message_recipient_request::QueryBy::Id(9),
+            )))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
@@ -380,7 +389,9 @@ mod coverage_tests {
     #[tokio::test]
     async fn list_user_inbox_scopes_the_operator_and_joins_the_messages() {
         // The operator identity is mandatory.
-        let svc = InternalMessageRecipientService { state: state_bare() };
+        let svc = InternalMessageRecipientService {
+            state: state_bare(),
+        };
         let err = svc
             .list_user_inbox(Request::new(PagingRequest::default()))
             .await
@@ -410,10 +421,7 @@ mod coverage_tests {
         assert!(log[0].contains("\"recipient_user_id\""), "{}", log[0]);
 
         // The numeric status filter folds onto the stored value name.
-        let state = Script::new()
-            .q([count_row(0)])
-            .none()
-            .state();
+        let state = Script::new().q([count_row(0)]).none().state();
         let svc = InternalMessageRecipientService {
             state: Arc::clone(&state),
         };
@@ -468,7 +476,9 @@ mod coverage_tests {
     #[tokio::test]
     async fn mark_as_read_only_touches_the_operator_rows() {
         // The operator identity is mandatory.
-        let svc = InternalMessageRecipientService { state: state_bare() };
+        let svc = InternalMessageRecipientService {
+            state: state_bare(),
+        };
         let err = svc
             .mark_notification_as_read(Request::new(MarkNotificationAsReadRequest::default()))
             .await
@@ -512,7 +522,9 @@ mod coverage_tests {
         assert_eq!(sql_log(&state.db).len(), 2);
 
         // The lookup failing surfaces as Internal.
-        let svc = InternalMessageRecipientService { state: state_bare() };
+        let svc = InternalMessageRecipientService {
+            state: state_bare(),
+        };
         let err = svc
             .mark_notification_as_read(authed(MarkNotificationAsReadRequest {
                 recipient_ids: vec![1],
@@ -526,7 +538,9 @@ mod coverage_tests {
     #[tokio::test]
     async fn mark_status_validates_then_bulk_updates() {
         // The operator identity is mandatory.
-        let svc = InternalMessageRecipientService { state: state_bare() };
+        let svc = InternalMessageRecipientService {
+            state: state_bare(),
+        };
         let err = svc
             .mark_notifications_status(Request::new(MarkNotificationsStatusRequest::default()))
             .await
@@ -534,7 +548,9 @@ mod coverage_tests {
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
 
         // The empty id set and the unknown status are refused.
-        let svc = InternalMessageRecipientService { state: state_bare() };
+        let svc = InternalMessageRecipientService {
+            state: state_bare(),
+        };
         let err = svc
             .mark_notifications_status(authed(MarkNotificationsStatusRequest {
                 recipient_ids: vec![],
@@ -573,7 +589,9 @@ mod coverage_tests {
             log[0]
         );
         // The bulk update failing surfaces as Internal.
-        let svc = InternalMessageRecipientService { state: state_bare() };
+        let svc = InternalMessageRecipientService {
+            state: state_bare(),
+        };
         let err = svc
             .mark_notifications_status(authed(MarkNotificationsStatusRequest {
                 recipient_ids: vec![1],
@@ -588,9 +606,13 @@ mod coverage_tests {
     #[tokio::test]
     async fn delete_from_inbox_scopes_to_the_operator() {
         // The operator identity is mandatory.
-        let svc = InternalMessageRecipientService { state: state_bare() };
+        let svc = InternalMessageRecipientService {
+            state: state_bare(),
+        };
         let err = svc
-            .delete_notification_from_inbox(Request::new(DeleteNotificationFromInboxRequest::default()))
+            .delete_notification_from_inbox(Request::new(
+                DeleteNotificationFromInboxRequest::default(),
+            ))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
@@ -613,7 +635,9 @@ mod coverage_tests {
             log[0]
         );
         // The delete failing surfaces as Internal.
-        let svc = InternalMessageRecipientService { state: state_bare() };
+        let svc = InternalMessageRecipientService {
+            state: state_bare(),
+        };
         let err = svc
             .delete_notification_from_inbox(authed(DeleteNotificationFromInboxRequest {
                 recipient_ids: vec![1],

@@ -198,11 +198,11 @@ mod tests {
     use super::*;
     use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
     use proto::proto::dict::service::v1::delete_language_request::QueryBy;
-    use proto::proto::dict::service::v1::language_service_server::LanguageService as _;
     use proto::proto::dict::service::v1::get_language_request::QueryBy as GetBy;
+    use proto::proto::dict::service::v1::language_service_server::LanguageService as _;
     use proto::proto::dict::service::v1::{
-        BatchCreateLanguagesRequest, CreateLanguageRequest, DeleteLanguageRequest, GetLanguageRequest,
-        UpdateLanguageRequest,
+        BatchCreateLanguagesRequest, CreateLanguageRequest, DeleteLanguageRequest,
+        GetLanguageRequest, UpdateLanguageRequest,
     };
     use proto::proto::pagination::PagingRequest;
     use std::sync::Arc;
@@ -237,7 +237,9 @@ mod tests {
     #[tokio::test]
     async fn list_maps_the_paged_rows_and_their_total() {
         let state = Script::new().q([count_row(1)]).q([row()]).state();
-        let svc = LanguageService { state: Arc::clone(&state) };
+        let svc = LanguageService {
+            state: Arc::clone(&state),
+        };
         let resp = svc
             .list(Request::new(PagingRequest::default()))
             .await
@@ -290,10 +292,12 @@ mod tests {
 
     #[tokio::test]
     async fn get_resolves_by_id_or_code_and_refuses_the_rest() {
-        let req = |q: Option<GetBy>| Request::new(GetLanguageRequest {
-            query_by: q,
-            ..Default::default()
-        });
+        let req = |q: Option<GetBy>| {
+            Request::new(GetLanguageRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
 
         let svc = LanguageService {
             state: Script::new().q([row()]).state(),
@@ -302,12 +306,18 @@ mod tests {
         assert_eq!(got.id, Some(3));
         // The by-code lookup rides the language-code column.
         let state = Script::new().q([row()]).state();
-        let svc = LanguageService { state: Arc::clone(&state) };
-        svc.get(req(Some(GetBy::Code("zh-CN".into())))).await.unwrap();
+        let svc = LanguageService {
+            state: Arc::clone(&state),
+        };
+        svc.get(req(Some(GetBy::Code("zh-CN".into()))))
+            .await
+            .unwrap();
         let log = sql_log(&state.db);
         assert!(log[0].contains(r#""language_code""#), "{}", log[0]);
         // No discriminator: a bad request.
-        let svc = LanguageService { state: state_bare() };
+        let svc = LanguageService {
+            state: state_bare(),
+        };
         let err = svc.get(req(None)).await.unwrap_err();
         assert_eq!(
             (err.code(), err.message()),
@@ -323,7 +333,9 @@ mod tests {
 
     #[tokio::test]
     async fn create_inserts_and_requires_the_data() {
-        let svc = LanguageService { state: state_bare() };
+        let svc = LanguageService {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreateLanguageRequest { data: None }))
             .await
@@ -332,7 +344,9 @@ mod tests {
 
         // The insert answers through RETURNING (the PostgreSQL dialect).
         let state = Script::new().q([row()]).state();
-        let svc = LanguageService { state: Arc::clone(&state) };
+        let svc = LanguageService {
+            state: Arc::clone(&state),
+        };
         svc.create(Request::new(CreateLanguageRequest {
             data: language_data(),
         }))
@@ -340,9 +354,15 @@ mod tests {
         .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 1);
-        assert!(log[0].starts_with("INSERT INTO \"sys_languages\""), "{}", log[0]);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_languages\""),
+            "{}",
+            log[0]
+        );
         // A failing insert surfaces as Internal.
-        let svc = LanguageService { state: state_bare() };
+        let svc = LanguageService {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreateLanguageRequest {
                 data: language_data(),
@@ -355,7 +375,9 @@ mod tests {
     #[tokio::test]
     async fn batch_create_inserts_each_item() {
         let state = Script::new().q([row()]).q([row()]).state();
-        let svc = LanguageService { state: Arc::clone(&state) };
+        let svc = LanguageService {
+            state: Arc::clone(&state),
+        };
         svc.batch_create(Request::new(BatchCreateLanguagesRequest {
             items: vec![language_data().unwrap(), language_data().unwrap()],
         }))
@@ -364,7 +386,9 @@ mod tests {
         assert_eq!(sql_log(&state.db).len(), 2);
         // An empty batch writes nothing.
         let state = Script::new().state();
-        let svc = LanguageService { state: Arc::clone(&state) };
+        let svc = LanguageService {
+            state: Arc::clone(&state),
+        };
         svc.batch_create(Request::new(BatchCreateLanguagesRequest { items: vec![] }))
             .await
             .unwrap();
@@ -374,7 +398,9 @@ mod tests {
     #[tokio::test]
     async fn update_patches_the_present_fields() {
         let state = Script::new().q([row()]).q([row()]).state();
-        let svc = LanguageService { state: Arc::clone(&state) };
+        let svc = LanguageService {
+            state: Arc::clone(&state),
+        };
         svc.update(Request::new(UpdateLanguageRequest {
             id: 3,
             data: Some(proto::proto::dict::service::v1::Language {
@@ -391,13 +417,19 @@ mod tests {
         .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 2);
-        assert!(log[0].contains(r#"WHERE "sys_languages"."id" = $1"#), "{}", log[0]);
+        assert!(
+            log[0].contains(r#"WHERE "sys_languages"."id" = $1"#),
+            "{}",
+            log[0]
+        );
         assert!(log[1].starts_with("UPDATE \"sys_languages\""), "{}", log[1]);
         assert!(log[1].contains("\"language_name\""), "{}", log[1]);
 
         // No data: still the timestamp-only write.
         let state = Script::new().q([row()]).q([row()]).state();
-        let svc = LanguageService { state: Arc::clone(&state) };
+        let svc = LanguageService {
+            state: Arc::clone(&state),
+        };
         svc.update(Request::new(UpdateLanguageRequest {
             id: 3,
             data: None,
@@ -424,7 +456,9 @@ mod tests {
 
     #[tokio::test]
     async fn delete_requires_the_id_discriminator() {
-        let svc = LanguageService { state: state_bare() };
+        let svc = LanguageService {
+            state: state_bare(),
+        };
         let err = svc
             .delete(Request::new(DeleteLanguageRequest::default()))
             .await
@@ -432,7 +466,9 @@ mod tests {
         assert_eq!(err.message(), "query_by required");
 
         let state = Script::new().exec(1).state();
-        let svc = LanguageService { state: Arc::clone(&state) };
+        let svc = LanguageService {
+            state: Arc::clone(&state),
+        };
         svc.delete(Request::new(DeleteLanguageRequest {
             query_by: Some(QueryBy::Id(3)),
         }))
@@ -440,7 +476,9 @@ mod tests {
         .unwrap();
         assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_languages\""));
         // The statement failing surfaces as Internal.
-        let svc = LanguageService { state: state_bare() };
+        let svc = LanguageService {
+            state: state_bare(),
+        };
         let err = svc
             .delete(Request::new(DeleteLanguageRequest {
                 query_by: Some(QueryBy::Id(3)),

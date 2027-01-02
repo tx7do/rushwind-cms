@@ -667,7 +667,10 @@ mod coverage_tests {
 
     #[tokio::test]
     async fn list_maps_the_paged_rows_and_their_total() {
-        let state = Script::new().q([count_row(1)]).q([trow(1, true, 0)]).state();
+        let state = Script::new()
+            .q([count_row(1)])
+            .q([trow(1, true, 0)])
+            .state();
         let svc = TaskService {
             state: Arc::clone(&state),
         };
@@ -737,7 +740,9 @@ mod coverage_tests {
         assert_eq!(got.id, Some(1));
 
         // By type name without an identity: refused before any query.
-        let svc = TaskService { state: state_bare() };
+        let svc = TaskService {
+            state: state_bare(),
+        };
         let err = svc
             .get(req(Some(taskv1::get_task_request::QueryBy::TypeName(
                 "backup".into(),
@@ -756,9 +761,7 @@ mod coverage_tests {
         };
         let got = svc
             .get(authed(GetTaskRequest {
-                query_by: Some(taskv1::get_task_request::QueryBy::TypeName(
-                    "backup".into(),
-                )),
+                query_by: Some(taskv1::get_task_request::QueryBy::TypeName("backup".into())),
                 ..Default::default()
             }))
             .await
@@ -774,22 +777,24 @@ mod coverage_tests {
         };
         let err = svc
             .get(authed(GetTaskRequest {
-                query_by: Some(taskv1::get_task_request::QueryBy::TypeName(
-                    "backup".into(),
-                )),
+                query_by: Some(taskv1::get_task_request::QueryBy::TypeName("backup".into())),
                 ..Default::default()
             }))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
-        let svc = TaskService { state: state_bare() };
+        let svc = TaskService {
+            state: state_bare(),
+        };
         let err = svc.get(req(None)).await.unwrap_err();
         assert_eq!(err.message(), "query_by required");
     }
 
     #[tokio::test]
     async fn create_validates_then_inserts() {
-        let svc = TaskService { state: state_bare() };
+        let svc = TaskService {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreateTaskRequest { data: None }))
             .await
@@ -822,20 +827,22 @@ mod coverage_tests {
         let svc = TaskService {
             state: Arc::clone(&state),
         };
-        svc.create(Request::new(CreateTaskRequest {
-            data: task_data(),
-        }))
-        .await
-        .unwrap();
+        svc.create(Request::new(CreateTaskRequest { data: task_data() }))
+            .await
+            .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 1);
-        assert!(log[0].starts_with("INSERT INTO \"sys_tasks\""), "{}", log[0]);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_tasks\""),
+            "{}",
+            log[0]
+        );
         // A failing insert surfaces as Internal.
-        let svc = TaskService { state: state_bare() };
+        let svc = TaskService {
+            state: state_bare(),
+        };
         let err = svc
-            .create(Request::new(CreateTaskRequest {
-                data: task_data(),
-            }))
+            .create(Request::new(CreateTaskRequest { data: task_data() }))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
@@ -843,7 +850,9 @@ mod coverage_tests {
 
     #[tokio::test]
     async fn update_follows_allow_missing_and_the_tenant_scope() {
-        let svc = TaskService { state: state_bare() };
+        let svc = TaskService {
+            state: state_bare(),
+        };
         let err = svc
             .update(Request::new(UpdateTaskRequest {
                 id: 1,
@@ -884,7 +893,11 @@ mod coverage_tests {
         .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 2);
-        assert!(log[1].starts_with("INSERT INTO \"sys_tasks\""), "{}", log[1]);
+        assert!(
+            log[1].starts_with("INSERT INTO \"sys_tasks\""),
+            "{}",
+            log[1]
+        );
 
         // Missing without the switch: not found.
         let svc = TaskService {
@@ -906,7 +919,9 @@ mod coverage_tests {
             data: task_data(),
             ..Default::default()
         });
-        request.metadata_mut().insert("x-tenant-id", "5".parse().unwrap());
+        request
+            .metadata_mut()
+            .insert("x-tenant-id", "5".parse().unwrap());
         let svc = TaskService {
             state: Script::new().q([trow(1, true, 9)]).state(),
         };
@@ -914,7 +929,10 @@ mod coverage_tests {
         assert_eq!(err.code(), tonic::Code::NotFound);
 
         // The happy path patches and forces the operator stamp.
-        let state = Script::new().q([trow(1, true, 0)]).q([trow(1, false, 0)]).state();
+        let state = Script::new()
+            .q([trow(1, true, 0)])
+            .q([trow(1, false, 0)])
+            .state();
         let svc = TaskService {
             state: Arc::clone(&state),
         };
@@ -939,7 +957,9 @@ mod coverage_tests {
 
     #[tokio::test]
     async fn delete_requires_the_id_discriminator() {
-        let svc = TaskService { state: state_bare() };
+        let svc = TaskService {
+            state: state_bare(),
+        };
         let err = svc
             .delete(Request::new(DeleteTaskRequest::default()))
             .await
@@ -958,10 +978,16 @@ mod coverage_tests {
         .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 2);
-        assert!(log[1].starts_with("DELETE FROM \"sys_tasks\""), "{}", log[1]);
+        assert!(
+            log[1].starts_with("DELETE FROM \"sys_tasks\""),
+            "{}",
+            log[1]
+        );
 
         // The leading read failing surfaces as Internal.
-        let svc = TaskService { state: state_bare() };
+        let svc = TaskService {
+            state: state_bare(),
+        };
         let err = svc
             .delete(Request::new(DeleteTaskRequest {
                 query_by: Some(taskv1::delete_task_request::QueryBy::Id(1)),
@@ -973,7 +999,9 @@ mod coverage_tests {
 
     #[tokio::test]
     async fn the_type_name_list_is_the_frozen_registration_set() {
-        let svc = TaskService { state: state_bare() };
+        let svc = TaskService {
+            state: state_bare(),
+        };
         let resp = svc
             .list_task_type_name(Request::new(pbjson_types::Empty {}))
             .await
@@ -1031,7 +1059,9 @@ mod coverage_tests {
         assert_eq!(resp.count, 1);
 
         // The fetch failing surfaces as Internal.
-        let svc = TaskService { state: state_bare() };
+        let svc = TaskService {
+            state: state_bare(),
+        };
         let err = svc
             .start_all_task(Request::new(pbjson_types::Empty {}))
             .await
@@ -1042,12 +1072,13 @@ mod coverage_tests {
     #[tokio::test]
     async fn control_task_flips_enable_by_the_control_type() {
         // No identity: refused before the lookup.
-        let svc = TaskService { state: state_bare() };
+        let svc = TaskService {
+            state: state_bare(),
+        };
         let err = svc
             .control_task(Request::new(ControlTaskRequest {
                 control_type: taskv1::control_task_request::ControlType::Start as i32,
                 type_name: "backup".into(),
-                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -1064,21 +1095,22 @@ mod coverage_tests {
             .control_task(authed(ControlTaskRequest {
                 control_type: 99,
                 type_name: "backup".into(),
-                ..Default::default()
             }))
             .await
             .unwrap_err();
         assert_eq!(err.message(), "unknown control type: 99");
 
         // Start enables; the write rides RETURNING.
-        let state = Script::new().q([trow(1, false, 0)]).q([trow(1, true, 0)]).state();
+        let state = Script::new()
+            .q([trow(1, false, 0)])
+            .q([trow(1, true, 0)])
+            .state();
         let svc = TaskService {
             state: Arc::clone(&state),
         };
         svc.control_task(authed(ControlTaskRequest {
             control_type: taskv1::control_task_request::ControlType::Start as i32,
             type_name: "backup".into(),
-            ..Default::default()
         }))
         .await
         .unwrap();
@@ -1087,14 +1119,16 @@ mod coverage_tests {
         assert!(log[1].starts_with("UPDATE \"sys_tasks\""), "{}", log[1]);
 
         // Stop disables; a scoped miss is not found.
-        let state = Script::new().q([trow(1, true, 0)]).q([trow(1, false, 0)]).state();
+        let state = Script::new()
+            .q([trow(1, true, 0)])
+            .q([trow(1, false, 0)])
+            .state();
         let svc = TaskService {
             state: Arc::clone(&state),
         };
         svc.control_task(authed(ControlTaskRequest {
             control_type: taskv1::control_task_request::ControlType::Stop as i32,
             type_name: "backup".into(),
-            ..Default::default()
         }))
         .await
         .unwrap();
@@ -1105,7 +1139,6 @@ mod coverage_tests {
             .control_task(authed(ControlTaskRequest {
                 control_type: taskv1::control_task_request::ControlType::Restart as i32,
                 type_name: "backup".into(),
-                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -1114,7 +1147,9 @@ mod coverage_tests {
 
     #[tokio::test]
     async fn task_executions_answer_the_empty_history() {
-        let svc = TaskService { state: state_bare() };
+        let svc = TaskService {
+            state: state_bare(),
+        };
         let resp = svc
             .list_task_executions(Request::new(ListTaskExecutionsRequest::default()))
             .await

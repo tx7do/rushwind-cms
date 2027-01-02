@@ -82,9 +82,17 @@ mod tests {
         delete_category(&state.db, 8).await.unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 3);
-        assert!(log[0].starts_with("INSERT INTO \"categories\""), "{}", log[0]);
+        assert!(
+            log[0].starts_with("INSERT INTO \"categories\""),
+            "{}",
+            log[0]
+        );
         assert!(log[1].starts_with("UPDATE \"categories\""), "{}", log[1]);
-        assert!(log[2].starts_with("DELETE FROM \"categories\""), "{}", log[2]);
+        assert!(
+            log[2].starts_with("DELETE FROM \"categories\""),
+            "{}",
+            log[2]
+        );
         // A failing write surfaces as Internal.
         let err = insert_category(&Script::new().state().db, Default::default())
             .await

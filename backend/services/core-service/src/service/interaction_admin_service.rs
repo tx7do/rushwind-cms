@@ -293,7 +293,12 @@ mod tests {
         }
     }
 
-    fn counter_row(id: i64, target_type: i16, metric: i16, count: i64) -> interaction_counters::Model {
+    fn counter_row(
+        id: i64,
+        target_type: i16,
+        metric: i16,
+        count: i64,
+    ) -> interaction_counters::Model {
         interaction_counters::Model {
             id,
             created_at: None,
@@ -332,10 +337,12 @@ mod tests {
         assert_eq!(err.message(), "platform admin only");
         // An unknown target family is a bad request — before any statement.
         let err = svc_of(&state_bare())
-            .purge_target_interactions(admin_request(interactionv1::PurgeTargetInteractionsRequest {
-                target_type: 3,
-                target_id: 9,
-            }))
+            .purge_target_interactions(admin_request(
+                interactionv1::PurgeTargetInteractionsRequest {
+                    target_type: 3,
+                    target_id: 9,
+                },
+            ))
             .await
             .unwrap_err();
         assert_eq!(err.message(), "invalid target type");
@@ -347,10 +354,12 @@ mod tests {
         let state = Script::new().exec(2).exec(1).exec(2).state();
         let svc = svc_of(&state);
         let resp = svc
-            .purge_target_interactions(admin_request(interactionv1::PurgeTargetInteractionsRequest {
-                target_type: 1,
-                target_id: 9,
-            }))
+            .purge_target_interactions(admin_request(
+                interactionv1::PurgeTargetInteractionsRequest {
+                    target_type: 1,
+                    target_id: 9,
+                },
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -359,8 +368,16 @@ mod tests {
         // BEGIN, the three wipes, COMMIT — and the best-effort audit row
         // (a failed audit write never fails the RPC: none was queued).
         assert_eq!(log[0], "BEGIN", "{}", log[0]);
-        assert!(log[1].starts_with("DELETE FROM \"post_likes\""), "{}", log[1]);
-        assert!(log[2].starts_with("DELETE FROM \"post_watches\""), "{}", log[2]);
+        assert!(
+            log[1].starts_with("DELETE FROM \"post_likes\""),
+            "{}",
+            log[1]
+        );
+        assert!(
+            log[2].starts_with("DELETE FROM \"post_watches\""),
+            "{}",
+            log[2]
+        );
         assert!(
             log[3].starts_with("DELETE FROM \"interaction_counters\""),
             "{}",
@@ -371,10 +388,12 @@ mod tests {
         // comment family: the comment's likes ride the comment branch.
         let state = Script::new().exec(4).exec(0).exec(0).state();
         let resp = svc_of(&state)
-            .purge_target_interactions(admin_request(interactionv1::PurgeTargetInteractionsRequest {
-                target_type: 2,
-                target_id: 9,
-            }))
+            .purge_target_interactions(admin_request(
+                interactionv1::PurgeTargetInteractionsRequest {
+                    target_type: 2,
+                    target_id: 9,
+                },
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -383,10 +402,12 @@ mod tests {
 
         // A failing wipe surfaces as Internal (the audit still best-efforts).
         let err = svc_of(&state_bare())
-            .purge_target_interactions(admin_request(interactionv1::PurgeTargetInteractionsRequest {
-                target_type: 1,
-                target_id: 9,
-            }))
+            .purge_target_interactions(admin_request(
+                interactionv1::PurgeTargetInteractionsRequest {
+                    target_type: 1,
+                    target_id: 9,
+                },
+            ))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
@@ -414,11 +435,23 @@ mod tests {
         let log = sql_log(&state.db);
         assert_eq!(log[0], "BEGIN", "{}", log[0]);
         assert!(log[1].contains("\"post_likes\""), "{}", log[1]);
-        assert!(log[2].starts_with("DELETE FROM \"post_likes\""), "{}", log[2]);
+        assert!(
+            log[2].starts_with("DELETE FROM \"post_likes\""),
+            "{}",
+            log[2]
+        );
         assert!(log[3].contains("\"comment_likes\""), "{}", log[3]);
-        assert!(log[4].starts_with("DELETE FROM \"comment_likes\""), "{}", log[4]);
+        assert!(
+            log[4].starts_with("DELETE FROM \"comment_likes\""),
+            "{}",
+            log[4]
+        );
         assert!(log[5].contains("\"post_watches\""), "{}", log[5]);
-        assert!(log[6].starts_with("DELETE FROM \"post_watches\""), "{}", log[6]);
+        assert!(
+            log[6].starts_with("DELETE FROM \"post_watches\""),
+            "{}",
+            log[6]
+        );
         assert_eq!(log[7], "COMMIT", "{}", log[7]);
 
         // One post like with drift: its counter rolls back to the ledger

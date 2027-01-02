@@ -422,7 +422,9 @@ mod coverage_tests {
     /// A request carrying the operator identity the BFF forwards.
     fn operator_request<T>(msg: T) -> Request<T> {
         let mut request = Request::new(msg);
-        request.metadata_mut().insert("x-user-id", "7".parse().unwrap());
+        request
+            .metadata_mut()
+            .insert("x-user-id", "7".parse().unwrap());
         request
     }
 
@@ -499,7 +501,11 @@ mod coverage_tests {
         assert_eq!(resp.like_count, 1);
         let log = sql_log(&state.db);
         assert!(log[0].contains("\"post_likes\""), "{}", log[0]);
-        assert!(log[1].starts_with("INSERT INTO \"post_likes\""), "{}", log[1]);
+        assert!(
+            log[1].starts_with("INSERT INTO \"post_likes\""),
+            "{}",
+            log[1]
+        );
         assert!(
             log[3].starts_with("INSERT INTO \"interaction_counters\""),
             "{}",
@@ -542,7 +548,11 @@ mod coverage_tests {
         assert!(!resp.liked);
         assert_eq!(resp.like_count, 0);
         let log = sql_log(&state.db);
-        assert!(log[1].starts_with("DELETE FROM \"post_likes\""), "{}", log[1]);
+        assert!(
+            log[1].starts_with("DELETE FROM \"post_likes\""),
+            "{}",
+            log[1]
+        );
         assert!(
             log[3].starts_with("UPDATE \"interaction_counters\""),
             "{}",
@@ -591,7 +601,11 @@ mod coverage_tests {
         assert!(resp.watched);
         assert_eq!(resp.watch_count, 1);
         let log = sql_log(&state.db);
-        assert!(log[1].starts_with("INSERT INTO \"post_watches\""), "{}", log[1]);
+        assert!(
+            log[1].starts_with("INSERT INTO \"post_watches\""),
+            "{}",
+            log[1]
+        );
 
         // Unwatch rolls back.
         let state = Script::new()
@@ -618,11 +632,12 @@ mod coverage_tests {
             .q([watch_row(2, 2)])
             .state();
         let resp = svc_of(&state)
-            .get_interaction_status(operator_request(interactionv1::GetInteractionStatusRequest {
-                target_type: 1,
-                target_ids: vec![1, 2],
-                ..Default::default()
-            }))
+            .get_interaction_status(operator_request(
+                interactionv1::GetInteractionStatusRequest {
+                    target_type: 1,
+                    target_ids: vec![1, 2],
+                },
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -634,11 +649,12 @@ mod coverage_tests {
         // comments: liked off comment_likes; watching never applies.
         let state = Script::new().q([comment_like_row(3, 2)]).state();
         let resp = svc_of(&state)
-            .get_interaction_status(operator_request(interactionv1::GetInteractionStatusRequest {
-                target_type: 2,
-                target_ids: vec![2],
-                ..Default::default()
-            }))
+            .get_interaction_status(operator_request(
+                interactionv1::GetInteractionStatusRequest {
+                    target_type: 2,
+                    target_ids: vec![2],
+                },
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -646,11 +662,12 @@ mod coverage_tests {
 
         // An unknown family is a bad request.
         let err = svc_of(&state_bare())
-            .get_interaction_status(operator_request(interactionv1::GetInteractionStatusRequest {
-                target_type: 0,
-                target_ids: vec![1],
-                ..Default::default()
-            }))
+            .get_interaction_status(operator_request(
+                interactionv1::GetInteractionStatusRequest {
+                    target_type: 0,
+                    target_ids: vec![1],
+                },
+            ))
             .await
             .unwrap_err();
         assert_eq!(err.message(), "invalid target type");
@@ -665,11 +682,12 @@ mod coverage_tests {
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
         // A failing ledger read answers Internal.
         let err = svc_of(&Script::new().q_err(db_err()).state())
-            .get_interaction_status(operator_request(interactionv1::GetInteractionStatusRequest {
-                target_type: 1,
-                target_ids: vec![1],
-                ..Default::default()
-            }))
+            .get_interaction_status(operator_request(
+                interactionv1::GetInteractionStatusRequest {
+                    target_type: 1,
+                    target_ids: vec![1],
+                },
+            ))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);

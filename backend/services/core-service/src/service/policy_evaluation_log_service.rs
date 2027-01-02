@@ -153,11 +153,17 @@ mod tests {
         let svc = PolicyEvaluationLogServiceImpl {
             state: Script::new().q([log_row(2)]).state(),
         };
-        let got = svc.get(req(Some(QueryBy::Id(2)))).await.unwrap().into_inner();
+        let got = svc
+            .get(req(Some(QueryBy::Id(2))))
+            .await
+            .unwrap()
+            .into_inner();
         assert_eq!(got.id, Some(2));
         assert_eq!(got.membership_id, Some(8));
 
-        let svc = PolicyEvaluationLogServiceImpl { state: state_bare() };
+        let svc = PolicyEvaluationLogServiceImpl {
+            state: state_bare(),
+        };
         let err = svc.get(req(None)).await.unwrap_err();
         assert_eq!(
             (err.code(), err.message()),
@@ -172,9 +178,13 @@ mod tests {
 
     #[tokio::test]
     async fn create_appends_and_requires_the_data() {
-        let svc = PolicyEvaluationLogServiceImpl { state: state_bare() };
+        let svc = PolicyEvaluationLogServiceImpl {
+            state: state_bare(),
+        };
         let err = svc
-            .create(Request::new(CreatePolicyEvaluationLogRequest { data: None }))
+            .create(Request::new(CreatePolicyEvaluationLogRequest {
+                data: None,
+            }))
             .await
             .unwrap_err();
         assert_eq!(err.message(), "invalid parameter");
@@ -196,13 +206,14 @@ mod tests {
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 1);
         assert!(
-            log[0]
-                .starts_with("INSERT INTO \"sys_policy_evaluation_logs\""),
+            log[0].starts_with("INSERT INTO \"sys_policy_evaluation_logs\""),
             "{}",
             log[0]
         );
         // A failing append surfaces as Internal.
-        let svc = PolicyEvaluationLogServiceImpl { state: state_bare() };
+        let svc = PolicyEvaluationLogServiceImpl {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreatePolicyEvaluationLogRequest {
                 data: Some(permv1::PolicyEvaluationLog::default()),

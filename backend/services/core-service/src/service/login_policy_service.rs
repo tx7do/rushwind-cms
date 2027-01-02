@@ -264,7 +264,9 @@ mod tests {
         assert_eq!(got.id, Some(2));
         assert_eq!(got.reason.as_deref(), Some("blocked"));
 
-        let svc = LoginPolicyService { state: state_bare() };
+        let svc = LoginPolicyService {
+            state: state_bare(),
+        };
         let err = svc.get(req(None)).await.unwrap_err();
         assert_eq!(
             (err.code(), err.message()),
@@ -279,7 +281,9 @@ mod tests {
 
     #[tokio::test]
     async fn create_inserts_and_requires_the_data() {
-        let svc = LoginPolicyService { state: state_bare() };
+        let svc = LoginPolicyService {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreateLoginPolicyRequest { data: None }))
             .await
@@ -290,11 +294,9 @@ mod tests {
         let svc = LoginPolicyService {
             state: Arc::clone(&state),
         };
-        svc.create(Request::new(CreateLoginPolicyRequest {
-            data: lp_data(),
-        }))
-        .await
-        .unwrap();
+        svc.create(Request::new(CreateLoginPolicyRequest { data: lp_data() }))
+            .await
+            .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 1);
         assert!(
@@ -302,11 +304,11 @@ mod tests {
             "{}",
             log[0]
         );
-        let svc = LoginPolicyService { state: state_bare() };
+        let svc = LoginPolicyService {
+            state: state_bare(),
+        };
         let err = svc
-            .create(Request::new(CreateLoginPolicyRequest {
-                data: lp_data(),
-            }))
+            .create(Request::new(CreateLoginPolicyRequest { data: lp_data() }))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
@@ -314,7 +316,9 @@ mod tests {
 
     #[tokio::test]
     async fn update_follows_the_allow_missing_switch() {
-        let svc = LoginPolicyService { state: state_bare() };
+        let svc = LoginPolicyService {
+            state: state_bare(),
+        };
         let err = svc
             .update(Request::new(UpdateLoginPolicyRequest {
                 id: 1,
@@ -351,7 +355,11 @@ mod tests {
         svc.update(update(true)).await.unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 2);
-        assert!(log[1].starts_with("INSERT INTO \"sys_login_policies\""), "{}", log[1]);
+        assert!(
+            log[1].starts_with("INSERT INTO \"sys_login_policies\""),
+            "{}",
+            log[1]
+        );
 
         // Present with the switch: the plain bulk update.
         let state = Script::new().q([lp_row(3)]).exec(1).state();
@@ -361,18 +369,26 @@ mod tests {
         svc.update(update(true)).await.unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 2);
-        assert!(log[1].starts_with("UPDATE \"sys_login_policies\""), "{}", log[1]);
+        assert!(
+            log[1].starts_with("UPDATE \"sys_login_policies\""),
+            "{}",
+            log[1]
+        );
         assert!(log[1].contains("\"value\""), "{}", log[1]);
 
         // The bulk update failing surfaces as Internal.
-        let svc = LoginPolicyService { state: state_bare() };
+        let svc = LoginPolicyService {
+            state: state_bare(),
+        };
         let err = svc.update(update(false)).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
     }
 
     #[tokio::test]
     async fn delete_requires_the_id_discriminator() {
-        let svc = LoginPolicyService { state: state_bare() };
+        let svc = LoginPolicyService {
+            state: state_bare(),
+        };
         let err = svc
             .delete(Request::new(DeleteLoginPolicyRequest::default()))
             .await
@@ -389,7 +405,9 @@ mod tests {
         .await
         .unwrap();
         assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_login_policies\""));
-        let svc = LoginPolicyService { state: state_bare() };
+        let svc = LoginPolicyService {
+            state: state_bare(),
+        };
         let err = svc
             .delete(Request::new(DeleteLoginPolicyRequest {
                 query_by: Some(QueryBy::Id(2)),

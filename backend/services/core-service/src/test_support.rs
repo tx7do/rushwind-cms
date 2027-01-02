@@ -91,7 +91,9 @@ impl Script {
 
     /// The next SELECT answers no rows (the `.one()` miss).
     pub fn none(mut self) -> Self {
-        self.db = self.db.append_query_results([Vec::<BTreeMap<String, Value>>::new()]);
+        self.db = self
+            .db
+            .append_query_results([Vec::<BTreeMap<String, Value>>::new()]);
         self
     }
 
@@ -108,11 +110,6 @@ impl Script {
         self
     }
 
-    /// The mock, for the cases the builder does not shape.
-    pub fn into_mock(self) -> MockDatabase {
-        self.db
-    }
-
     pub fn state(self) -> Arc<AppState> {
         state_over(self.db.into_connection())
     }
@@ -127,11 +124,6 @@ pub fn count_row(n: i64) -> BTreeMap<String, Value> {
 /// A generic database failure (the `DbErr` path of the next statement).
 pub fn db_err() -> sea_orm::DbErr {
     sea_orm::DbErr::Custom("boom".into())
-}
-
-/// A one-row exec answer (the DELETE / plain-INSERT result).
-pub fn exec_ok() -> MockExecResult {
-    exec_n(1)
 }
 
 /// An exec answer reporting `rows_affected`.

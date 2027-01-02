@@ -242,18 +242,26 @@ mod tests {
     #[tokio::test]
     async fn exists_and_get_read_the_language_row() {
         let state = Script::new().q([count_row(1)]).state();
-        assert!(post_translation_exists(&state.db, 5, "zh-CN").await.unwrap());
+        assert!(post_translation_exists(&state.db, 5, "zh-CN")
+            .await
+            .unwrap());
         let state = Script::new().q([count_row(0)]).state();
-        assert!(!post_translation_exists(&state.db, 5, "zh-CN").await.unwrap());
+        assert!(!post_translation_exists(&state.db, 5, "zh-CN")
+            .await
+            .unwrap());
         let err = post_translation_exists(&Script::new().q_err(db_err()).state().db, 5, "zh-CN")
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
 
-        let got = get_post_translation(&Script::new().q([post_translation(2, 5)]).state().db, 5, "zh-CN")
-            .await
-            .unwrap()
-            .unwrap();
+        let got = get_post_translation(
+            &Script::new().q([post_translation(2, 5)]).state().db,
+            5,
+            "zh-CN",
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(got.id, 2);
         // A missing translation is None, not an error.
         let got = get_post_translation(&Script::new().none().state().db, 5, "zh-CN")
@@ -274,7 +282,9 @@ mod tests {
         assert_eq!(err.message(), "post id is required");
 
         let state = Script::new().q([post_translation(9, 5)]).state();
-        let got = create_post_translation(&state.db, 5, fields("en")).await.unwrap();
+        let got = create_post_translation(&state.db, 5, fields("en"))
+            .await
+            .unwrap();
         assert_eq!(got.id, 9);
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 1);

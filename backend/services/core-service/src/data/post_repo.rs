@@ -75,12 +75,9 @@ pub async fn delete_post(db: &DatabaseConnection, id: i64) -> StatusResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{
-        db_err, post_category, post_tag, post_translation, sql_log, Script,
-    };
     use crate::test_support::post as post_fixture;
+    use crate::test_support::{db_err, post_category, post_tag, post_translation, sql_log, Script};
     use sea_orm::Set;
-
 
     #[tokio::test]
     async fn post_by_id_and_code_resolve_hit_miss_and_failure() {

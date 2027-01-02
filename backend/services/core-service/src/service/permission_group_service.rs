@@ -151,6 +151,7 @@ use crate::data::permission_group_repo;
 mod tests {
     use super::*;
     use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use proto::proto::pagination::PagingRequest;
     use proto::proto::permission::service::v1::delete_permission_group_request::QueryBy;
     use proto::proto::permission::service::v1::get_permission_group_request::QueryBy as GetBy;
     use proto::proto::permission::service::v1::permission_group_service_server::PermissionGroupService as _;
@@ -158,7 +159,6 @@ mod tests {
         CreatePermissionGroupRequest, DeletePermissionGroupRequest, GetPermissionGroupRequest,
         PermissionGroup, UpdatePermissionGroupRequest,
     };
-    use proto::proto::pagination::PagingRequest;
     use std::sync::Arc;
 
     fn group(id: i64) -> sys_permission_groups::Model {
@@ -261,7 +261,9 @@ mod tests {
         assert_eq!(got.id, Some(2));
         assert_eq!(got.name.as_deref(), Some("g2"));
 
-        let svc = PermissionGroupService { state: state_bare() };
+        let svc = PermissionGroupService {
+            state: state_bare(),
+        };
         let err = svc.get(req(None)).await.unwrap_err();
         assert_eq!(
             (err.code(), err.message()),
@@ -276,7 +278,9 @@ mod tests {
 
     #[tokio::test]
     async fn create_inserts_and_requires_the_data() {
-        let svc = PermissionGroupService { state: state_bare() };
+        let svc = PermissionGroupService {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreatePermissionGroupRequest { data: None }))
             .await
@@ -299,7 +303,9 @@ mod tests {
             "{}",
             log[0]
         );
-        let svc = PermissionGroupService { state: state_bare() };
+        let svc = PermissionGroupService {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreatePermissionGroupRequest {
                 data: group_data(),
@@ -329,7 +335,11 @@ mod tests {
         .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 2);
-        assert!(log[1].starts_with("UPDATE \"sys_permission_groups\""), "{}", log[1]);
+        assert!(
+            log[1].starts_with("UPDATE \"sys_permission_groups\""),
+            "{}",
+            log[1]
+        );
         assert!(log[1].contains("\"sort_order\""), "{}", log[1]);
 
         // No data: still the timestamp-only write.
@@ -363,7 +373,9 @@ mod tests {
 
     #[tokio::test]
     async fn delete_requires_the_id_discriminator() {
-        let svc = PermissionGroupService { state: state_bare() };
+        let svc = PermissionGroupService {
+            state: state_bare(),
+        };
         let err = svc
             .delete(Request::new(DeletePermissionGroupRequest::default()))
             .await
@@ -380,7 +392,9 @@ mod tests {
         .await
         .unwrap();
         assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_permission_groups\""));
-        let svc = PermissionGroupService { state: state_bare() };
+        let svc = PermissionGroupService {
+            state: state_bare(),
+        };
         let err = svc
             .delete(Request::new(DeletePermissionGroupRequest {
                 query_by: Some(QueryBy::Id(1)),

@@ -315,7 +315,9 @@ mod coverage_tests {
     use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
     use commentv1::comment_service_server::CommentService as _;
     use commentv1::delete_comment_request::QueryBy;
-    use commentv1::{CreateCommentRequest, DeleteCommentRequest, GetCommentRequest, UpdateCommentRequest};
+    use commentv1::{
+        CreateCommentRequest, DeleteCommentRequest, GetCommentRequest, UpdateCommentRequest,
+    };
     use proto::proto::pagination::PagingRequest;
     use store::entities::site_settings;
 
@@ -409,10 +411,7 @@ mod coverage_tests {
         );
         let mut null_value = setting("x");
         null_value.value = None;
-        assert!(
-            bool_setting(&Script::new().q([null_value]).state().db, "enable_comments")
-                .await
-        );
+        assert!(bool_setting(&Script::new().q([null_value]).state().db, "enable_comments").await);
         assert!(bool_setting(&Script::new().none().state().db, "enable_comments").await);
         assert!(bool_setting(&Script::new().q_err(db_err()).state().db, "enable_comments").await);
     }
@@ -545,24 +544,24 @@ mod coverage_tests {
         assert!(log[2].starts_with("INSERT INTO \"comments\""), "{}", log[2]);
 
         // A non-guest author skips the guest switch entirely.
-        let state = Script::new().q([setting("true")]).q([comment_row(9)]).state();
-        svc_of(&state)
-            .create(data(None))
-            .await
-            .unwrap();
+        let state = Script::new()
+            .q([setting("true")])
+            .q([comment_row(9)])
+            .state();
+        svc_of(&state).create(data(None)).await.unwrap();
         assert_eq!(sql_log(&state.db).len(), 2);
         // A failing insert surfaces as Internal.
         let svc = svc_of(&Script::new().q([setting("true")]).state());
-        let err = svc
-            .create(data(None))
-            .await
-            .unwrap_err();
+        let err = svc.create(data(None)).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
     }
 
     #[tokio::test]
     async fn update_patches_content_and_sticky() {
-        let state = Script::new().q([comment_row(2)]).q([comment_row(2)]).state();
+        let state = Script::new()
+            .q([comment_row(2)])
+            .q([comment_row(2)])
+            .state();
         let svc = svc_of(&state);
         let updated = svc
             .update(Request::new(UpdateCommentRequest {
@@ -584,7 +583,10 @@ mod coverage_tests {
         assert!(log[1].starts_with("UPDATE \"comments\""), "{}", log[1]);
 
         // No data: still the timestamp-only write.
-        let state = Script::new().q([comment_row(2)]).q([comment_row(2)]).state();
+        let state = Script::new()
+            .q([comment_row(2)])
+            .q([comment_row(2)])
+            .state();
         svc_of(&state)
             .update(Request::new(UpdateCommentRequest {
                 id: 2,

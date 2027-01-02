@@ -122,7 +122,9 @@ mod tests {
         .unwrap();
         assert_eq!(got.id, 2);
         assert!(sql_log(&state.db)[0].starts_with("INSERT INTO \"sys_tasks\""));
-        let err = insert_tasks(&state_bare().db, Default::default()).await.unwrap_err();
+        let err = insert_tasks(&state_bare().db, Default::default())
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
 
         let mut ret = task(3);
@@ -168,7 +170,11 @@ mod tests {
         let state = Script::new().exec(1).state();
         delete_task_scoped(&state.db, 1, None).await.unwrap();
         let log = sql_log(&state.db);
-        assert!(log[0].starts_with("DELETE FROM \"sys_tasks\""), "{}", log[0]);
+        assert!(
+            log[0].starts_with("DELETE FROM \"sys_tasks\""),
+            "{}",
+            log[0]
+        );
         assert!(!log[0].contains("tenant_id"), "{}", log[0]);
 
         // Tenant-scoped: the predicate rides along.

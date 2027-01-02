@@ -201,9 +201,13 @@ mod tests {
     #[tokio::test]
     async fn exists_and_get_read_the_language_row() {
         let state = Script::new().q([count_row(1)]).state();
-        assert!(page_translation_exists(&state.db, 5, "zh-CN").await.unwrap());
+        assert!(page_translation_exists(&state.db, 5, "zh-CN")
+            .await
+            .unwrap());
         let state = Script::new().q([count_row(0)]).state();
-        assert!(!page_translation_exists(&state.db, 5, "zh-CN").await.unwrap());
+        assert!(!page_translation_exists(&state.db, 5, "zh-CN")
+            .await
+            .unwrap());
 
         let got = get_page_translation(
             &Script::new().q([page_translation(2, 5)]).state().db,

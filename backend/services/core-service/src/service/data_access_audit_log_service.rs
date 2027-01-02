@@ -294,10 +294,16 @@ mod coverage_tests {
         let svc = DataAccessAuditLogService {
             state: Script::new().q([dal_row(2)]).state(),
         };
-        let got = svc.get(req(Some(QueryBy::Id(2)))).await.unwrap().into_inner();
+        let got = svc
+            .get(req(Some(QueryBy::Id(2))))
+            .await
+            .unwrap()
+            .into_inner();
         assert_eq!(got.id, Some(2));
 
-        let svc = DataAccessAuditLogService { state: state_bare() };
+        let svc = DataAccessAuditLogService {
+            state: state_bare(),
+        };
         let err = svc.get(req(None)).await.unwrap_err();
         assert_eq!(
             (err.code(), err.message()),
@@ -312,7 +318,9 @@ mod coverage_tests {
 
     #[tokio::test]
     async fn create_requires_the_data_and_writes() {
-        let svc = DataAccessAuditLogService { state: state_bare() };
+        let svc = DataAccessAuditLogService {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreateDataAccessAuditLogRequest { data: None }))
             .await

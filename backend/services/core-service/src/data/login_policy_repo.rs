@@ -114,7 +114,9 @@ mod tests {
         let state = Script::new().exec(1).state();
         delete_login_policies(&state.db, 1).await.unwrap();
         assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_login_policies\""));
-        let err = delete_login_policies(&state_bare().db, 1).await.unwrap_err();
+        let err = delete_login_policies(&state_bare().db, 1)
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
     }
 }

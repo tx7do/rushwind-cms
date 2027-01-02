@@ -448,13 +448,12 @@ mod tests {
                 ..Default::default()
             })
         };
-        let svc = svc_of(
-            &Script::new()
-                .q([tag(5)])
-                .q([tag_translation(1, 5)])
-                .state(),
-        );
-        let got = svc.get(req(Some(QueryBy::Id(5)))).await.unwrap().into_inner();
+        let svc = svc_of(&Script::new().q([tag(5)]).q([tag_translation(1, 5)]).state());
+        let got = svc
+            .get(req(Some(QueryBy::Id(5))))
+            .await
+            .unwrap()
+            .into_inner();
         assert_eq!(got.id, Some(5));
         assert_eq!(got.code.as_deref(), Some("tag-5"));
         assert_eq!(got.translations[0].name.as_deref(), Some("标签"));
@@ -571,11 +570,7 @@ mod tests {
         assert!(log[6].starts_with("SELECT"), "{}", log[6]);
 
         // No data: the timestamp-only write, no translation pass.
-        let state = Script::new()
-            .q([tag(4)])
-            .q([tag(4)])
-            .none()
-            .state();
+        let state = Script::new().q([tag(4)]).q([tag(4)]).none().state();
         svc_of(&state)
             .update(Request::new(UpdateTagRequest {
                 id: 4,
@@ -638,12 +633,13 @@ mod tests {
             .into_inner();
         assert!(!resp.exists);
         let svc = svc_of(&Script::new().q([count_row(1)]).state());
-        assert!(svc
-            .translation_exists(Request::new(TagTranslationExistsRequest::default()))
-            .await
-            .unwrap()
-            .into_inner()
-            .exists);
+        assert!(
+            svc.translation_exists(Request::new(TagTranslationExistsRequest::default()))
+                .await
+                .unwrap()
+                .into_inner()
+                .exists
+        );
 
         // get: a hit maps; a miss answers the empty message (a code query
         // degrades to id 0).
@@ -750,12 +746,14 @@ mod tests {
         // Missing translation without the switch: not found; with it: an
         // insert.
         let svc = svc_of(&Script::new().q([count_row(0)]).state());
-        let err = svc
-            .update_translation(update(false))
-            .await
-            .unwrap_err();
+        let err = svc.update_translation(update(false)).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
-        let svc = svc_of(&Script::new().q([count_row(0)]).q([tag_translation(3, 4)]).state());
+        let svc = svc_of(
+            &Script::new()
+                .q([count_row(0)])
+                .q([tag_translation(3, 4)])
+                .state(),
+        );
         let got = svc
             .update_translation(update(true))
             .await
@@ -778,10 +776,7 @@ mod tests {
         assert_eq!(got.id, Some(3));
         assert!(sql_log(&state.db)[2].starts_with("UPDATE \"tag_translations\""));
         let svc = svc_of(&Script::new().q([count_row(1)]).none().state());
-        let err = svc
-            .update_translation(update(false))
-            .await
-            .unwrap_err();
+        let err = svc.update_translation(update(false)).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
     }
 

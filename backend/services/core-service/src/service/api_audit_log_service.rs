@@ -242,11 +242,17 @@ mod tests {
         let svc = ApiAuditLogService {
             state: Script::new().q([log_row(2)]).state(),
         };
-        let got = svc.get(req(Some(QueryBy::Id(2)))).await.unwrap().into_inner();
+        let got = svc
+            .get(req(Some(QueryBy::Id(2))))
+            .await
+            .unwrap()
+            .into_inner();
         assert_eq!(got.id, Some(2));
         assert_eq!(got.username.as_deref(), Some("admin"));
 
-        let svc = ApiAuditLogService { state: state_bare() };
+        let svc = ApiAuditLogService {
+            state: state_bare(),
+        };
         let err = svc.get(req(None)).await.unwrap_err();
         assert_eq!(
             (err.code(), err.message()),
@@ -261,7 +267,9 @@ mod tests {
 
     #[tokio::test]
     async fn create_requires_the_data_and_writes() {
-        let svc = ApiAuditLogService { state: state_bare() };
+        let svc = ApiAuditLogService {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreateApiAuditLogRequest { data: None }))
             .await

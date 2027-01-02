@@ -1196,7 +1196,6 @@ mod tests {
                     ..Default::default()
                 }),
                 password: Some("s3cret".into()),
-                ..Default::default()
             }))
             .await
             .unwrap()

@@ -30,7 +30,9 @@ struct Entry {
 
 impl Entry {
     fn alive(&self) -> bool {
-        self.expires_at.is_none_or(|deadline| Instant::now() < deadline)
+        // Option::is_none_or needs 1.82; the workspace MSRV is 1.81.
+        self.expires_at
+            .map_or(true, |deadline| Instant::now() < deadline)
     }
 }
 
@@ -44,11 +46,7 @@ struct Store {
 
 impl Store {
     fn get(&mut self, key: &str) -> Option<&Entry> {
-        let expired = self
-            .map
-            .get(key)
-            .map(|e| !e.alive())
-            .unwrap_or(false);
+        let expired = self.map.get(key).map(|e| !e.alive()).unwrap_or(false);
         if expired {
             self.map.remove(key);
         }
@@ -67,7 +65,9 @@ impl Store {
             Some(e) => match e.expires_at {
                 None => -1,
                 Some(deadline) => {
-                    let ms = deadline.saturating_duration_since(Instant::now()).as_millis();
+                    let ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis();
                     ((ms + 500) / 1000) as i64
                 }
             },
@@ -84,7 +84,14 @@ impl Store {
         let mut keys: Vec<String> = self
             .map
             .iter()
-            .filter(|(k, e)| e.alive() && (if exact { k.as_str() == pattern } else { k.starts_with(prefix) }))
+            .filter(|(k, e)| {
+                e.alive()
+                    && (if exact {
+                        k.as_str() == pattern
+                    } else {
+                        k.starts_with(prefix)
+                    })
+            })
             .map(|(k, _)| k.clone())
             .collect();
         keys.sort();
@@ -104,7 +111,9 @@ pub struct FakeRedis {
 impl FakeRedis {
     /// Starts the server on an ephemeral port (needs a tokio runtime).
     pub async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind 127.0.0.1:0");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind 127.0.0.1:0");
         let addr = listener.local_addr().unwrap();
         let store = Arc::new(Mutex::new(Store::default()));
         let loop_store = Arc::clone(&store);
@@ -391,8 +400,10 @@ fn execute(command: &[String], store: &Arc<Mutex<Store>>, out: &mut Vec<u8>) {
                 None => write_error(out, "NOSCRIPT no matching script"),
             }
         }
-        ("SCRIPT", 2) if args[0].to_ascii_uppercase() == "LOAD" => {
-            let hash = sha1_smol::Sha1::from(args[1].as_bytes()).digest().to_string();
+        ("SCRIPT", 2) if args[0].eq_ignore_ascii_case("LOAD") => {
+            let hash = sha1_smol::Sha1::from(args[1].as_bytes())
+                .digest()
+                .to_string();
             store
                 .lock()
                 .unwrap()
@@ -462,10 +473,10 @@ fn scan_command(args: &[String], store: &Arc<Mutex<Store>>, out: &mut Vec<u8>) {
     let mut pattern = "*".to_string();
     let mut i = 1;
     while i + 1 < args.len() {
-        if args[i].to_ascii_uppercase() == "MATCH" {
+        if args[i].eq_ignore_ascii_case("MATCH") {
             pattern = args[i + 1].clone();
             i += 2;
-        } else if args[i].to_ascii_uppercase() == "COUNT" {
+        } else if args[i].eq_ignore_ascii_case("COUNT") {
             i += 2;
         } else {
             i += 1;
@@ -494,7 +505,10 @@ fn eval_command(
         // The token store's verify-and-revoke rotation:
         // KEYS[1]=rt key, KEYS[2]=at key, ARGV[1]=the presented refresh.
         let (keys, argv) = rest.split_at(num_keys.min(rest.len()));
-        let (rt, at) = (keys.first().cloned().unwrap_or_default(), keys.get(1).cloned().unwrap_or_default());
+        let (rt, at) = (
+            keys.first().cloned().unwrap_or_default(),
+            keys.get(1).cloned().unwrap_or_default(),
+        );
         let presented = argv.first().cloned().unwrap_or_default();
         let mut store = store.lock().unwrap();
         let stored = store.get(&rt).map(|e| e.value.clone());
@@ -510,7 +524,10 @@ fn eval_command(
         // KEYS[1]=counter, ARGV[1]=threshold, ARGV[2]=ttl.
         let (keys, argv) = rest.split_at(num_keys.min(rest.len()));
         let key = keys.first().cloned().unwrap_or_default();
-        let threshold: i64 = argv.first().and_then(|v| v.parse().ok()).unwrap_or(i64::MAX);
+        let threshold: i64 = argv
+            .first()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(i64::MAX);
         let ttl: u64 = argv.get(1).and_then(|v| v.parse().ok()).unwrap_or(900);
         let mut store = store.lock().unwrap();
         let current = store
@@ -672,7 +689,11 @@ return {0, current}
                 .await
                 .unwrap();
         }
-        assert_eq!(last, (0, 5), "the fifth failure increments to the threshold");
+        assert_eq!(
+            last,
+            (0, 5),
+            "the fifth failure increments to the threshold"
+        );
         // At/above the threshold the counter freezes.
         let frozen: (i64, i64) = script
             .key("cms:login:fail:ip:1.2.3.4")

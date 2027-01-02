@@ -559,8 +559,9 @@ mod tests {
     use contentv1::post_service_server::PostService as _;
     use contentv1::{
         CreatePostRequest, CreatePostTranslationRequest, DeletePostRequest,
-        DeletePostTranslationRequest, GetPostRequest, PostTranslation, PostTranslationExistsRequest,
-        SearchPostsRequest, UpdatePostRequest, UpdatePostTranslationRequest,
+        DeletePostTranslationRequest, GetPostRequest, PostTranslation,
+        PostTranslationExistsRequest, SearchPostsRequest, UpdatePostRequest,
+        UpdatePostTranslationRequest,
     };
     use proto::proto::pagination::PagingRequest;
     use std::collections::BTreeMap;
@@ -860,7 +861,6 @@ mod tests {
                 language: "zh-CN".into(),
                 page: 2,
                 page_size: 10,
-                ..Default::default()
             }))
             .await
             .unwrap()
@@ -935,12 +935,13 @@ mod tests {
             .into_inner();
         assert!(resp.exists);
         let svc = svc_of(&Script::new().q([count_row(0)]).state());
-        assert!(!svc
-            .translation_exists(Request::new(PostTranslationExistsRequest::default()))
-            .await
-            .unwrap()
-            .into_inner()
-            .exists);
+        assert!(
+            !svc.translation_exists(Request::new(PostTranslationExistsRequest::default()))
+                .await
+                .unwrap()
+                .into_inner()
+                .exists
+        );
 
         // get: a hit maps; a miss answers the empty message (a code query
         // degrades to id 0).
@@ -967,9 +968,7 @@ mod tests {
         // path writes one row.
         let svc = svc_of(&state_bare());
         let err = svc
-            .create_translation(Request::new(
-                CreatePostTranslationRequest::default(),
-            ))
+            .create_translation(Request::new(CreatePostTranslationRequest::default()))
             .await
             .unwrap_err();
         assert_eq!(err.message(), "data required");
@@ -1017,11 +1016,16 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
-        let got = svc_of(&Script::new().q([count_row(0)]).q([post_translation(3, 4)]).state())
-            .update_translation(update(true))
-            .await
-            .unwrap()
-            .into_inner();
+        let got = svc_of(
+            &Script::new()
+                .q([count_row(0)])
+                .q([post_translation(3, 4)])
+                .state(),
+        )
+        .update_translation(update(true))
+        .await
+        .unwrap()
+        .into_inner();
         assert_eq!(got.id, Some(3));
         // Present: the row by id updates; a vanished id is not found.
         let state = Script::new()
@@ -1045,8 +1049,9 @@ mod tests {
 
     #[tokio::test]
     async fn translation_delete_validates_the_query_forms() {
-        let del =
-            |q: Option<DeleteTranslationBy>| Request::new(DeletePostTranslationRequest { query_by: q });
+        let del = |q: Option<DeleteTranslationBy>| {
+            Request::new(DeletePostTranslationRequest { query_by: q })
+        };
         let svc = svc_of(&state_bare());
         let err = svc.delete_translation(del(None)).await.unwrap_err();
         assert_eq!(err.message(), "query_by required");

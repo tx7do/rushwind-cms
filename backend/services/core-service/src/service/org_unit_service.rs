@@ -574,7 +574,10 @@ mod coverage_tests {
         let mut plain = vec![OrgUnit::default()];
         fill_user_names(&mut plain, &users);
         assert_eq!(
-            (plain[0].leader_name.as_deref(), plain[0].contact_user_name.as_deref()),
+            (
+                plain[0].leader_name.as_deref(),
+                plain[0].contact_user_name.as_deref()
+            ),
             (None, None)
         );
     }
@@ -743,7 +746,8 @@ mod coverage_tests {
             stmts[1].0
         );
         assert!(
-            has_string(&stmts[1].1, |s| s == "ON") && has_string(&stmts[1].1, |s| s == "DEPARTMENT"),
+            has_string(&stmts[1].1, |s| s == "ON")
+                && has_string(&stmts[1].1, |s| s == "DEPARTMENT"),
             "{:?}",
             stmts[1].1
         );

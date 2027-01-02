@@ -342,13 +342,13 @@ mod tests {
 mod coverage_tests {
     use super::*;
     use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use proto::proto::pagination::PagingRequest;
     use proto::proto::permission::service::v1::delete_menu_request::QueryBy as DeleteBy;
     use proto::proto::permission::service::v1::get_menu_request::QueryBy as GetBy;
     use proto::proto::permission::service::v1::menu_service_server::MenuService as _;
     use proto::proto::permission::service::v1::{
         CreateMenuRequest, DeleteMenuRequest, GetMenuRequest, Menu, MenuMeta, UpdateMenuRequest,
     };
-    use proto::proto::pagination::PagingRequest;
     use std::sync::Arc;
 
     fn mrow(id: i64, parent: Option<i64>) -> sys_menus::Model {
@@ -448,7 +448,9 @@ mod coverage_tests {
         assert_eq!(log.len(), 2);
         assert!(log[1].contains("\"parent_id\""), "{}", log[1]);
 
-        let svc = MenuService { state: state_bare() };
+        let svc = MenuService {
+            state: state_bare(),
+        };
         let err = svc.get(req(None)).await.unwrap_err();
         assert_eq!(err.message(), "query_by required");
         // A leaf has no children (the empty batch answers).
@@ -467,7 +469,9 @@ mod coverage_tests {
 
     #[tokio::test]
     async fn create_inserts_the_menu_with_its_meta() {
-        let svc = MenuService { state: state_bare() };
+        let svc = MenuService {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreateMenuRequest { data: None }))
             .await
@@ -494,10 +498,16 @@ mod coverage_tests {
         .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 1);
-        assert!(log[0].starts_with("INSERT INTO \"sys_menus\""), "{}", log[0]);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_menus\""),
+            "{}",
+            log[0]
+        );
         assert!(log[0].contains("\"meta\""), "{}", log[0]);
         // A failing insert surfaces as Internal.
-        let svc = MenuService { state: state_bare() };
+        let svc = MenuService {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreateMenuRequest {
                 data: Some(Menu::default()),
@@ -530,7 +540,11 @@ mod coverage_tests {
         .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 2);
-        assert!(log[0].contains(r#"WHERE "sys_menus"."id" = $1"#), "{}", log[0]);
+        assert!(
+            log[0].contains(r#"WHERE "sys_menus"."id" = $1"#),
+            "{}",
+            log[0]
+        );
         assert!(log[1].starts_with("UPDATE \"sys_menus\""), "{}", log[1]);
         assert!(log[1].contains("\"path\""), "{}", log[1]);
 
@@ -565,7 +579,9 @@ mod coverage_tests {
 
     #[tokio::test]
     async fn delete_requires_the_id_discriminator() {
-        let svc = MenuService { state: state_bare() };
+        let svc = MenuService {
+            state: state_bare(),
+        };
         let err = svc
             .delete(Request::new(DeleteMenuRequest::default()))
             .await
@@ -583,7 +599,9 @@ mod coverage_tests {
         .await
         .unwrap();
         assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_menus\""));
-        let svc = MenuService { state: state_bare() };
+        let svc = MenuService {
+            state: state_bare(),
+        };
         let err = svc
             .delete(Request::new(DeleteMenuRequest {
                 query_by: Some(DeleteBy::Id(1)),

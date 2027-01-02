@@ -44,13 +44,14 @@ mod tests {
     async fn translate_echoes_the_content_back_verbatim() {
         // No provider yet: the same-language passthrough over a state that
         // never touches the database.
-        let svc = TranslatorService { state: state_bare() };
+        let svc = TranslatorService {
+            state: state_bare(),
+        };
         let got = svc
             .translate(Request::new(translatorv1::TranslateRequest {
                 source_language: Some("en".into()),
                 target_language: Some("zh".into()),
                 content: Some("hello world".into()),
-                ..Default::default()
             }))
             .await
             .unwrap()
@@ -59,7 +60,9 @@ mod tests {
         assert_eq!(got.raw_content.as_deref(), Some("hello world"));
 
         // A missing content echoes the empty string.
-        let svc = TranslatorService { state: state_bare() };
+        let svc = TranslatorService {
+            state: state_bare(),
+        };
         let got = svc
             .translate(Request::new(translatorv1::TranslateRequest::default()))
             .await

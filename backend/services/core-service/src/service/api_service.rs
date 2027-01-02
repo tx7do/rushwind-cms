@@ -195,8 +195,7 @@ mod tests {
     use proto::proto::permission::service::v1::delete_api_request::QueryBy as DeleteBy;
     use proto::proto::permission::service::v1::get_api_request::QueryBy as GetBy;
     use proto::proto::permission::service::v1::{
-        Api, CreateApiRequest, DeleteApiRequest, GetApiRequest, SyncApisRequest,
-        UpdateApiRequest,
+        Api, CreateApiRequest, DeleteApiRequest, GetApiRequest, SyncApisRequest, UpdateApiRequest,
     };
     use std::sync::Arc;
 
@@ -299,7 +298,9 @@ mod tests {
         assert_eq!(got.id, Some(3));
         assert_eq!(got.path.as_deref(), Some("/p3"));
 
-        let svc = ApiService { state: state_bare() };
+        let svc = ApiService {
+            state: state_bare(),
+        };
         let err = svc.get(req(None)).await.unwrap_err();
         assert_eq!(
             (err.code(), err.message()),
@@ -314,7 +315,9 @@ mod tests {
 
     #[tokio::test]
     async fn create_inserts_and_requires_the_data() {
-        let svc = ApiService { state: state_bare() };
+        let svc = ApiService {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreateApiRequest { data: None }))
             .await
@@ -331,7 +334,9 @@ mod tests {
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 1);
         assert!(log[0].starts_with("INSERT INTO \"sys_apis\""), "{}", log[0]);
-        let svc = ApiService { state: state_bare() };
+        let svc = ApiService {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreateApiRequest { data: api_data() }))
             .await
@@ -378,7 +383,9 @@ mod tests {
 
     #[tokio::test]
     async fn delete_requires_the_id_discriminator() {
-        let svc = ApiService { state: state_bare() };
+        let svc = ApiService {
+            state: state_bare(),
+        };
         let err = svc
             .delete(Request::new(DeleteApiRequest::default()))
             .await
@@ -395,7 +402,9 @@ mod tests {
         .await
         .unwrap();
         assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_apis\""));
-        let svc = ApiService { state: state_bare() };
+        let svc = ApiService {
+            state: state_bare(),
+        };
         let err = svc
             .delete(Request::new(DeleteApiRequest {
                 query_by: Some(DeleteBy::Id(1)),
@@ -447,7 +456,9 @@ mod tests {
         assert!(log[1].starts_with("INSERT INTO \"sys_apis\""), "{}", log[1]);
 
         // The lookup failing answers Internal.
-        let svc = ApiService { state: state_bare() };
+        let svc = ApiService {
+            state: state_bare(),
+        };
         let err = svc
             .sync_apis(Request::new(SyncApisRequest {
                 apis: vec![api_data().unwrap()],

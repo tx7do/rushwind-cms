@@ -745,8 +745,9 @@ mod coverage_tests {
     async fn malformed_credential_wire_refuses_before_any_lookup() {
         let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
         for wire in ["not base64!", ""] {
-            let err =
-                verify_credential(&db, 3, ("USERNAME", "alice".into()), wire).await.unwrap_err();
+            let err = verify_credential(&db, 3, ("USERNAME", "alice".into()), wire)
+                .await
+                .unwrap_err();
             assert_eq!((err.status, err.reason), (401, "BAD_REQUEST"), "{wire}");
             assert_eq!(err.message, "invalid credential format");
         }
@@ -811,10 +812,14 @@ mod coverage_tests {
                 vec![credential(1, "ENABLED", &fast_hash("s3cret"))],
             ])
             .into_connection();
-        let (uid, tid) =
-            verify_credential(&db, 0, ("USERNAME", "alice".into()), &wire_password("s3cret"))
-                .await
-                .unwrap();
+        let (uid, tid) = verify_credential(
+            &db,
+            0,
+            ("USERNAME", "alice".into()),
+            &wire_password("s3cret"),
+        )
+        .await
+        .unwrap();
         assert_eq!((uid, tid), (7, 3));
 
         // The single candidate with the wrong password: the password split.
@@ -834,10 +839,14 @@ mod coverage_tests {
     #[tokio::test]
     async fn the_happy_path_answers_the_user_and_its_tenant() {
         let db = ok("ENABLED", "s3cret");
-        let (uid, tid) =
-            verify_credential(&db, 3, ("USERNAME", "alice".into()), &wire_password("s3cret"))
-                .await
-                .unwrap();
+        let (uid, tid) = verify_credential(
+            &db,
+            3,
+            ("USERNAME", "alice".into()),
+            &wire_password("s3cret"),
+        )
+        .await
+        .unwrap();
         assert_eq!((uid, tid), (7, 3));
         // The wrong password against the same row: INVALID_PASSWORD.
         let db = ok("ENABLED", "s3cret");
@@ -1059,7 +1068,7 @@ mod coverage_tests {
                 .append_query_results([Vec::<sys_user_roles::Model>::new()])
                 .into_connection(),
         )
-            .await;
+        .await;
         // Bindings without granted permissions.
         forbidden(
             MockDatabase::new(DatabaseBackend::Postgres)
@@ -1067,7 +1076,7 @@ mod coverage_tests {
                 .append_query_results([Vec::<sys_role_permissions::Model>::new()])
                 .into_connection(),
         )
-            .await;
+        .await;
         // Permissions that miss the required code.
         forbidden(
             MockDatabase::new(DatabaseBackend::Postgres)
@@ -1076,7 +1085,7 @@ mod coverage_tests {
                 .append_query_results([[permission(50, "other:code")]])
                 .into_connection(),
         )
-            .await;
+        .await;
         // The gate passes but the roles carry no codes.
         forbidden(
             MockDatabase::new(DatabaseBackend::Postgres)
@@ -1086,7 +1095,7 @@ mod coverage_tests {
                 .append_query_results([[role(10, None)]])
                 .into_connection(),
         )
-            .await;
+        .await;
 
         // The happy path: the codes fill in.
         let db = MockDatabase::new(DatabaseBackend::Postgres)
@@ -1106,7 +1115,9 @@ mod coverage_tests {
             .append_query_errors([db_err()])
             .into_connection();
         let mut codes = Vec::new();
-        let err = resolve_authority(&db, 7, "x", &mut codes).await.unwrap_err();
+        let err = resolve_authority(&db, 7, "x", &mut codes)
+            .await
+            .unwrap_err();
         assert_eq!((err.status, err.reason), (500, ""));
     }
 
@@ -1117,7 +1128,9 @@ mod coverage_tests {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([[credential(1, "ENABLED", &fast_hash("x"))]])
             .into_connection();
-        let err = register_user(&db, "", "alice", "pw", None).await.unwrap_err();
+        let err = register_user(&db, "", "alice", "pw", None)
+            .await
+            .unwrap_err();
         assert_eq!((err.status, err.reason), (409, "CONFLICT"));
         assert_eq!(err.message, "username already exists");
     }

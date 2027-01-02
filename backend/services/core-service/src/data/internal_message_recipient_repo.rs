@@ -100,15 +100,22 @@ mod tests {
     #[tokio::test]
     async fn internal_message_recipients_by_id_hits_misses_and_fails() {
         let state = Script::new().q([rcpt(1)]).state();
-        let got = internal_message_recipients_by_id(&state.db, 1).await.unwrap();
+        let got = internal_message_recipients_by_id(&state.db, 1)
+            .await
+            .unwrap();
         assert_eq!(got.id, 1);
         assert_eq!(got.recipient_user_id, Some(7));
 
         let state = Script::new().none().state();
-        let err = internal_message_recipients_by_id(&state.db, 9).await.unwrap_err();
+        let err = internal_message_recipients_by_id(&state.db, 9)
+            .await
+            .unwrap_err();
         assert_eq!(
             (err.code(), err.message()),
-            (tonic::Code::NotFound, "internal message recipients not found")
+            (
+                tonic::Code::NotFound,
+                "internal message recipients not found"
+            )
         );
         let err = internal_message_recipients_by_id(&state_bare().db, 1)
             .await
@@ -129,10 +136,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(got.id, 2);
-        assert!(
-            sql_log(&state.db)[0]
-                .starts_with("INSERT INTO \"internal_message_recipients\"")
-        );
+        assert!(sql_log(&state.db)[0].starts_with("INSERT INTO \"internal_message_recipients\""));
         let err = insert_internal_message_recipients(&state_bare().db, Default::default())
             .await
             .unwrap_err();
@@ -143,22 +147,20 @@ mod tests {
         let state = Script::new().q([ret]).state();
         let mut a: internal_message_recipients::ActiveModel = rcpt(3).into();
         a.status = sea_orm::Set(Some("READ".into()));
-        let got = update_internal_message_recipients(&state.db, a).await.unwrap();
+        let got = update_internal_message_recipients(&state.db, a)
+            .await
+            .unwrap();
         assert_eq!(got.status.as_deref(), Some("READ"));
-        assert!(
-            sql_log(&state.db)[0]
-                .starts_with("UPDATE \"internal_message_recipients\"")
-        );
+        assert!(sql_log(&state.db)[0].starts_with("UPDATE \"internal_message_recipients\""));
     }
 
     #[tokio::test]
     async fn delete_internal_message_recipients_sweeps_one_row() {
         let state = Script::new().exec(1).state();
-        delete_internal_message_recipients(&state.db, 1).await.unwrap();
-        assert!(
-            sql_log(&state.db)[0]
-                .starts_with("DELETE FROM \"internal_message_recipients\"")
-        );
+        delete_internal_message_recipients(&state.db, 1)
+            .await
+            .unwrap();
+        assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"internal_message_recipients\""));
         let err = delete_internal_message_recipients(&state_bare().db, 1)
             .await
             .unwrap_err();

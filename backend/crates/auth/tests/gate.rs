@@ -10,7 +10,7 @@ use axum::http::{Request, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::Router;
-use rushwind_authn::{AuthClaims, AuthnError, Authenticator};
+use rushwind_authn::{AuthClaims, Authenticator, AuthnError};
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -25,10 +25,11 @@ impl Authenticator for FixedAuthenticator {
     }
     fn authenticate_token(&self, token: &str) -> Result<AuthClaims, AuthnError> {
         if token == self.0 {
-            let claims: serde_json::Map<String, Value> = serde_json::from_value(serde_json::json!({
-                "sub": "alice", "uid": 7, "tid": 3, "jti": "jti-1", "roc": ["editor"]
-            }))
-            .unwrap();
+            let claims: serde_json::Map<String, Value> =
+                serde_json::from_value(serde_json::json!({
+                    "sub": "alice", "uid": 7, "tid": 3, "jti": "jti-1", "roc": ["editor"]
+                }))
+                .unwrap();
             Ok(AuthClaims(claims))
         } else {
             Err(AuthnError::Unauthenticated)
@@ -132,7 +133,10 @@ async fn a_session_miss_answers_like_an_expired_token() {
     // Off the whitelist (revoked/expired row).
     let resp = get_with_bearer(Some("good-token-for-jti-revoked")).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(body_json(resp.into_body()).await["message"], "access token expired");
+    assert_eq!(
+        body_json(resp.into_body()).await["message"],
+        "access token expired"
+    );
 }
 
 #[tokio::test]
@@ -168,15 +172,21 @@ async fn the_app_package_anchors_the_same_envelope() {
     // gate body is deployment-shared, only the package differs.
     let auth: Arc<dyn Authenticator> = Arc::new(FixedAuthenticator("good-token"));
     let checker: Arc<dyn AccessTokenChecker + 'static> = Arc::new(FixedChecker);
-    let app = Router::new()
-        .route("/probe", get(|| async { "x" }))
-        .layer(axum::middleware::from_fn(move |req, next| {
-            let auth = Arc::clone(&auth);
-            let checker = Arc::clone(&checker);
-            async move { auth_gate(auth, checker, "app.service.v1", req, next).await }
-        }));
+    let app =
+        Router::new()
+            .route("/probe", get(|| async { "x" }))
+            .layer(axum::middleware::from_fn(move |req, next| {
+                let auth = Arc::clone(&auth);
+                let checker = Arc::clone(&checker);
+                async move { auth_gate(auth, checker, "app.service.v1", req, next).await }
+            }));
     let resp = app
-        .oneshot(Request::builder().uri("/probe").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/probe")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);

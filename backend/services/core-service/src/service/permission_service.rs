@@ -278,6 +278,7 @@ impl permissionv1::permission_service_server::PermissionService for PermissionSe
 mod tests {
     use super::*;
     use crate::test_support::{count_row, db_err, sql_log, state_bare, Script};
+    use proto::proto::pagination::PagingRequest;
     use proto::proto::permission::service::v1::delete_permission_request::QueryBy as DeleteBy;
     use proto::proto::permission::service::v1::get_permission_request::QueryBy as GetBy;
     use proto::proto::permission::service::v1::list_permission_resources_request::ResourceType;
@@ -287,7 +288,6 @@ mod tests {
         ListPermissionCodesByIdsRequest, ListPermissionResourcesRequest, Permission,
         SyncPermissionsRequest, UpdatePermissionRequest,
     };
-    use proto::proto::pagination::PagingRequest;
     use std::sync::Arc;
 
     fn perm(id: i64) -> sys_permissions::Model {
@@ -338,7 +338,11 @@ mod tests {
         }
     }
 
-    fn role_binding(id: i64, role_id: i64, permission_id: i64) -> store::entities::sys_role_permissions::Model {
+    fn role_binding(
+        id: i64,
+        role_id: i64,
+        permission_id: i64,
+    ) -> store::entities::sys_role_permissions::Model {
         store::entities::sys_role_permissions::Model {
             id,
             created_at: None,
@@ -434,7 +438,9 @@ mod tests {
         assert_eq!(got.id, Some(3));
         assert_eq!(got.name.as_deref(), Some("perm-3"));
 
-        let svc = PermissionService { state: state_bare() };
+        let svc = PermissionService {
+            state: state_bare(),
+        };
         let err = svc.get(req(None)).await.unwrap_err();
         assert_eq!(
             (err.code(), err.message()),
@@ -450,14 +456,18 @@ mod tests {
 
     #[tokio::test]
     async fn create_refuses_reserved_codes_and_inserts_the_rest() {
-        let svc = PermissionService { state: state_bare() };
+        let svc = PermissionService {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreatePermissionRequest { data: None }))
             .await
             .unwrap_err();
         assert_eq!(err.message(), "data required");
         // The sys: namespace is server-owned.
-        let svc = PermissionService { state: state_bare() };
+        let svc = PermissionService {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreatePermissionRequest {
                 data: perm_data("sys:access_backend"),
@@ -477,9 +487,15 @@ mod tests {
         .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 1);
-        assert!(log[0].starts_with("INSERT INTO \"sys_permissions\""), "{}", log[0]);
+        assert!(
+            log[0].starts_with("INSERT INTO \"sys_permissions\""),
+            "{}",
+            log[0]
+        );
         // A failing insert surfaces as Internal.
-        let svc = PermissionService { state: state_bare() };
+        let svc = PermissionService {
+            state: state_bare(),
+        };
         let err = svc
             .create(Request::new(CreatePermissionRequest {
                 data: perm_data("task:view"),
@@ -492,7 +508,9 @@ mod tests {
     #[tokio::test]
     async fn update_patches_and_refuses_reserved_codes() {
         // The reserved-code gate leads, before any query.
-        let svc = PermissionService { state: state_bare() };
+        let svc = PermissionService {
+            state: state_bare(),
+        };
         let err = svc
             .update(Request::new(UpdatePermissionRequest {
                 id: 3,
@@ -535,14 +553,24 @@ mod tests {
         .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 2);
-        assert!(log[0].contains(r#"WHERE "sys_permissions"."id" = $1"#), "{}", log[0]);
-        assert!(log[1].starts_with("UPDATE \"sys_permissions\""), "{}", log[1]);
+        assert!(
+            log[0].contains(r#"WHERE "sys_permissions"."id" = $1"#),
+            "{}",
+            log[0]
+        );
+        assert!(
+            log[1].starts_with("UPDATE \"sys_permissions\""),
+            "{}",
+            log[1]
+        );
         assert!(log[1].contains("\"name\""), "{}", log[1]);
     }
 
     #[tokio::test]
     async fn delete_supports_all_three_discriminators() {
-        let svc = PermissionService { state: state_bare() };
+        let svc = PermissionService {
+            state: state_bare(),
+        };
         let err = svc
             .delete(Request::new(DeletePermissionRequest::default()))
             .await
@@ -584,7 +612,9 @@ mod tests {
         assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"sys_permissions\""));
 
         // Nothing queued: Internal.
-        let svc = PermissionService { state: state_bare() };
+        let svc = PermissionService {
+            state: state_bare(),
+        };
         let err = svc
             .delete(Request::new(DeletePermissionRequest {
                 query_by: Some(DeleteBy::Id(3)),
@@ -597,7 +627,9 @@ mod tests {
     #[tokio::test]
     async fn sync_permissions_surfaces_the_db_failure() {
         // The enabled-menu scan leads; an empty queue fails it.
-        let svc = PermissionService { state: state_bare() };
+        let svc = PermissionService {
+            state: state_bare(),
+        };
         let err = svc
             .sync_permissions(Request::new(SyncPermissionsRequest {
                 operator_id: Some(7),
@@ -618,7 +650,9 @@ mod tests {
             })
         };
         // Both id sets empty: refused before any query.
-        let svc = PermissionService { state: state_bare() };
+        let svc = PermissionService {
+            state: state_bare(),
+        };
         let err = svc
             .list_permission_resources(req(vec![], vec![], vec![]))
             .await
@@ -686,7 +720,9 @@ mod tests {
         assert!(resp.resources.is_empty());
 
         // The resource query failing answers Internal.
-        let svc = PermissionService { state: state_bare() };
+        let svc = PermissionService {
+            state: state_bare(),
+        };
         let err = svc
             .list_permission_resources(req(vec![], vec![10], vec![ResourceType::Api as i32]))
             .await

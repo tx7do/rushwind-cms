@@ -450,17 +450,23 @@ mod tests {
 
     #[tokio::test]
     async fn get_loads_the_row_and_its_translations() {
-        let req = |q: Option<QueryBy>| Request::new(GetCategoryRequest {
-            query_by: q,
-            ..Default::default()
-        });
+        let req = |q: Option<QueryBy>| {
+            Request::new(GetCategoryRequest {
+                query_by: q,
+                ..Default::default()
+            })
+        };
         let svc = svc_of(
             &Script::new()
                 .q([category(5)])
                 .q([category_translation(1, 5)])
                 .state(),
         );
-        let got = svc.get(req(Some(QueryBy::Id(5)))).await.unwrap().into_inner();
+        let got = svc
+            .get(req(Some(QueryBy::Id(5))))
+            .await
+            .unwrap()
+            .into_inner();
         assert_eq!(got.id, Some(5));
         assert_eq!(got.code.as_deref(), Some("cat-5"));
         assert_eq!(got.translations[0].name.as_deref(), Some("新闻"));
@@ -504,7 +510,11 @@ mod tests {
         assert_eq!(created.id, Some(9));
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 3);
-        assert!(log[0].starts_with("INSERT INTO \"categories\""), "{}", log[0]);
+        assert!(
+            log[0].starts_with("INSERT INTO \"categories\""),
+            "{}",
+            log[0]
+        );
         assert!(
             log[1].starts_with("INSERT INTO \"category_translations\""),
             "{}",
@@ -564,12 +574,26 @@ mod tests {
             "{}",
             log[2]
         );
-        assert!(log[3].starts_with("UPDATE \"category_translations\""), "{}", log[3]);
-        assert!(log[5].starts_with("INSERT INTO \"category_translations\""), "{}", log[5]);
+        assert!(
+            log[3].starts_with("UPDATE \"category_translations\""),
+            "{}",
+            log[3]
+        );
+        assert!(
+            log[5].starts_with("INSERT INTO \"category_translations\""),
+            "{}",
+            log[5]
+        );
         assert!(log[6].starts_with("SELECT"), "{}", log[6]);
 
         // No data: the timestamp-only write, no translation pass.
-        let svc = svc_of(&Script::new().q([category(4)]).q([category(4)]).none().state());
+        let svc = svc_of(
+            &Script::new()
+                .q([category(4)])
+                .q([category(4)])
+                .none()
+                .state(),
+        );
         svc.update(Request::new(UpdateCategoryRequest {
             id: 4,
             data: None,
@@ -623,12 +647,13 @@ mod tests {
             .into_inner();
         assert!(!resp.exists);
         let svc = svc_of(&Script::new().q([count_row(1)]).state());
-        assert!(svc
-            .translation_exists(Request::new(CategoryTranslationExistsRequest::default()))
-            .await
-            .unwrap()
-            .into_inner()
-            .exists);
+        assert!(
+            svc.translation_exists(Request::new(CategoryTranslationExistsRequest::default()))
+                .await
+                .unwrap()
+                .into_inner()
+                .exists
+        );
 
         // get: a hit maps; a miss answers the empty message (a code
         // query degrades to id 0).
@@ -737,8 +762,17 @@ mod tests {
         let svc = svc_of(&Script::new().q([count_row(0)]).state());
         let err = svc.update_translation(update(false)).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
-        let svc = svc_of(&Script::new().q([count_row(0)]).q([category_translation(3, 4)]).state());
-        let got = svc.update_translation(update(true)).await.unwrap().into_inner();
+        let svc = svc_of(
+            &Script::new()
+                .q([count_row(0)])
+                .q([category_translation(3, 4)])
+                .state(),
+        );
+        let got = svc
+            .update_translation(update(true))
+            .await
+            .unwrap()
+            .into_inner();
         assert_eq!(got.id, Some(3));
 
         // Present: the row by id updates; a vanished id is not found.
@@ -748,7 +782,11 @@ mod tests {
             .q([category_translation(3, 4)])
             .state();
         let svc = svc_of(&state);
-        let got = svc.update_translation(update(false)).await.unwrap().into_inner();
+        let got = svc
+            .update_translation(update(false))
+            .await
+            .unwrap()
+            .into_inner();
         assert_eq!(got.id, Some(3));
         assert!(sql_log(&state.db)[2].starts_with("UPDATE \"category_translations\""));
         let svc = svc_of(&Script::new().q([count_row(1)]).none().state());
@@ -758,18 +796,27 @@ mod tests {
 
     #[tokio::test]
     async fn translation_delete_validates_the_id_mode_only() {
-        let del = |q: Option<DeleteBy>| Request::new(DeleteCategoryTranslationRequest { query_by: q });
+        let del =
+            |q: Option<DeleteBy>| Request::new(DeleteCategoryTranslationRequest { query_by: q });
         let svc = svc_of(&state_bare());
         let err = svc.delete_translation(del(None)).await.unwrap_err();
         assert_eq!(err.message(), "query_by required");
         let svc = svc_of(&state_bare());
-        let err = svc.delete_translation(del(Some(DeleteBy::Id(0)))).await.unwrap_err();
-        assert_eq!(err.message(), "id is required for delete category translation");
+        let err = svc
+            .delete_translation(del(Some(DeleteBy::Id(0))))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.message(),
+            "id is required for delete category translation"
+        );
 
         // Both modes delete (the identifier form is taken as-is).
         let state = Script::new().exec(1).state();
         let svc = svc_of(&state);
-        svc.delete_translation(del(Some(DeleteBy::Id(3)))).await.unwrap();
+        svc.delete_translation(del(Some(DeleteBy::Id(3))))
+            .await
+            .unwrap();
         assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"category_translations\""));
         let state = Script::new().exec(1).state();
         let svc = svc_of(&state);
@@ -784,8 +831,10 @@ mod tests {
         assert!(sql_log(&state.db)[0].starts_with("DELETE FROM \"category_translations\""));
         // A delete with nothing queued surfaces as Internal.
         let svc = svc_of(&state_bare());
-        let err = svc.delete_translation(del(Some(DeleteBy::Id(3)))).await.unwrap_err();
+        let err = svc
+            .delete_translation(del(Some(DeleteBy::Id(3))))
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
     }
 }
-

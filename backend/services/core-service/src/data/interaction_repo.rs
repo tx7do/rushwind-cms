@@ -416,24 +416,44 @@ mod tests {
             .q([watch(1, 9)])
             .exec(1)
             .state();
-        insert_post_likes(&state.db, Default::default()).await.unwrap();
+        insert_post_likes(&state.db, Default::default())
+            .await
+            .unwrap();
         let mut a: post_likes::ActiveModel = like(1, 9).into();
         a.post_id = Set(Some(8));
         update_post_likes(&state.db, a).await.unwrap();
         delete_post_likes(&state.db, 1).await.unwrap();
-        insert_post_watches(&state.db, Default::default()).await.unwrap();
+        insert_post_watches(&state.db, Default::default())
+            .await
+            .unwrap();
         let mut a: post_watches::ActiveModel = watch(1, 9).into();
         a.post_id = Set(Some(8));
         update_post_watches(&state.db, a).await.unwrap();
         delete_post_watches(&state.db, 1).await.unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 6);
-        assert!(log[0].starts_with("INSERT INTO \"post_likes\""), "{}", log[0]);
+        assert!(
+            log[0].starts_with("INSERT INTO \"post_likes\""),
+            "{}",
+            log[0]
+        );
         assert!(log[1].starts_with("UPDATE \"post_likes\""), "{}", log[1]);
-        assert!(log[2].starts_with("DELETE FROM \"post_likes\""), "{}", log[2]);
-        assert!(log[3].starts_with("INSERT INTO \"post_watches\""), "{}", log[3]);
+        assert!(
+            log[2].starts_with("DELETE FROM \"post_likes\""),
+            "{}",
+            log[2]
+        );
+        assert!(
+            log[3].starts_with("INSERT INTO \"post_watches\""),
+            "{}",
+            log[3]
+        );
         assert!(log[4].starts_with("UPDATE \"post_watches\""), "{}", log[4]);
-        assert!(log[5].starts_with("DELETE FROM \"post_watches\""), "{}", log[5]);
+        assert!(
+            log[5].starts_with("DELETE FROM \"post_watches\""),
+            "{}",
+            log[5]
+        );
         // A failing write surfaces as Internal.
         let err = insert_post_likes(&Script::new().state().db, Default::default())
             .await
@@ -515,7 +535,9 @@ mod tests {
         ];
         for (metric, target_type, table) in cases {
             let state = Script::new().q([count_row(3)]).state();
-            let n = count_ledger(&state.db, metric, target_type, 9).await.unwrap();
+            let n = count_ledger(&state.db, metric, target_type, 9)
+                .await
+                .unwrap();
             assert_eq!(n, 3, "{metric}/{target_type}");
             let log = sql_log(&state.db);
             assert!(log[0].contains(table), "{}: {}", table, log[0]);
@@ -531,10 +553,17 @@ mod tests {
     async fn ledger_wipes_report_the_rows_removed() {
         let state = Script::new().exec(2).exec(3).exec(1).state();
         assert_eq!(delete_post_likes_of_post(&state.db, 9).await.unwrap(), 2);
-        assert_eq!(delete_comment_likes_of_comment(&state.db, 9).await.unwrap(), 3);
+        assert_eq!(
+            delete_comment_likes_of_comment(&state.db, 9).await.unwrap(),
+            3
+        );
         assert_eq!(delete_post_watches_of_post(&state.db, 9).await.unwrap(), 1);
         let log = sql_log(&state.db);
-        assert!(log[0].starts_with("DELETE FROM \"post_likes\""), "{}", log[0]);
+        assert!(
+            log[0].starts_with("DELETE FROM \"post_likes\""),
+            "{}",
+            log[0]
+        );
         assert!(
             log[1].starts_with("DELETE FROM \"comment_likes\""),
             "{}",
@@ -559,8 +588,14 @@ mod tests {
             .q([comment_like(3, 7)])
             .q([watch(4, 8)])
             .state();
-        assert_eq!(post_like_targets_of_user(&state.db, 2).await.unwrap(), [5, 6]);
-        assert_eq!(comment_like_targets_of_user(&state.db, 2).await.unwrap(), [7]);
+        assert_eq!(
+            post_like_targets_of_user(&state.db, 2).await.unwrap(),
+            [5, 6]
+        );
+        assert_eq!(
+            comment_like_targets_of_user(&state.db, 2).await.unwrap(),
+            [7]
+        );
         assert_eq!(post_watch_targets_of_user(&state.db, 2).await.unwrap(), [8]);
         // A row without its target id drops out of the scan.
         let mut dangling = like(9, 0);

@@ -249,9 +249,15 @@ mod tests {
         let state = Script::new().exec(4).state();
         truncate_biz_permissions(&state.db).await.unwrap();
         let log = sql_log(&state.db);
-        assert!(log[0].starts_with("DELETE FROM \"sys_permissions\""), "{}", log[0]);
+        assert!(
+            log[0].starts_with("DELETE FROM \"sys_permissions\""),
+            "{}",
+            log[0]
+        );
         assert!(log[0].contains("NOT LIKE"), "{}", log[0]);
-        let err = truncate_biz_permissions(&state_bare().db).await.unwrap_err();
+        let err = truncate_biz_permissions(&state_bare().db)
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
     }
 
@@ -308,7 +314,11 @@ mod tests {
             .unwrap();
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 1);
-        assert!(log[0].starts_with("UPDATE \"sys_permissions\""), "{}", log[0]);
+        assert!(
+            log[0].starts_with("UPDATE \"sys_permissions\""),
+            "{}",
+            log[0]
+        );
         assert!(log[0].contains("\"group_id\""), "{}", log[0]);
         let err = update_for_sync(&state_bare().db, 5, None, None)
             .await
@@ -328,9 +338,21 @@ mod tests {
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 6);
         assert_eq!(log[0], "BEGIN");
-        assert!(log[1].starts_with("DELETE FROM \"sys_permissions\""), "{}", log[1]);
-        assert!(log[2].starts_with("DELETE FROM \"sys_permission_apis\""), "{}", log[2]);
-        assert!(log[3].starts_with("DELETE FROM \"sys_permission_menus\""), "{}", log[3]);
+        assert!(
+            log[1].starts_with("DELETE FROM \"sys_permissions\""),
+            "{}",
+            log[1]
+        );
+        assert!(
+            log[2].starts_with("DELETE FROM \"sys_permission_apis\""),
+            "{}",
+            log[2]
+        );
+        assert!(
+            log[3].starts_with("DELETE FROM \"sys_permission_menus\""),
+            "{}",
+            log[3]
+        );
         assert!(
             log[4].starts_with("DELETE FROM \"sys_role_permissions\""),
             "{}",
@@ -339,7 +361,9 @@ mod tests {
         assert_eq!(log[5], "COMMIT");
 
         // A mid-way failure aborts with Internal.
-        let err = delete_by_ids_cascade(&state_bare().db, &[7]).await.unwrap_err();
+        let err = delete_by_ids_cascade(&state_bare().db, &[7])
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
     }
 }
