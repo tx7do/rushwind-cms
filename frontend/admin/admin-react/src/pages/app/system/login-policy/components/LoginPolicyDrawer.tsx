@@ -1,10 +1,11 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ProFormInstance } from '@ant-design/pro-components';
 import {
   DrawerForm,
   ProFormText,
   ProFormDigit,
   ProFormSelect,
+  ProFormRadio,
   ProFormTextArea,
 } from '@ant-design/pro-components';
 import { App } from 'antd';
@@ -43,6 +44,15 @@ const LoginPolicyDrawer: React.FC<LoginPolicyDrawerProps> = ({
 
   const [confirmLoading, setConfirmLoading] = useState(false);
 
+  useEffect(() => {
+    if (!open) return;
+    if (mode === 'edit' && data) {
+      formRef.current?.setFieldsValue(data);
+    } else {
+      formRef.current?.resetFields();
+    }
+  }, [open, mode, data]);
+
   // 创建策略
   const createMutation = useCreateLoginPolicy({
     onSuccess: () => {
@@ -70,19 +80,19 @@ const LoginPolicyDrawer: React.FC<LoginPolicyDrawerProps> = ({
   });
 
   // 提交表单
-  const handleSubmit = async (values: any) => {
+  const handleSubmit = async (values: Record<string, unknown>) => {
     setConfirmLoading(true);
 
     try {
       // target_id 是 proto uint32：留空不传，避免空串/undefined 触发 protojson 400
-      const payload: any = { ...values };
+      const payload: Record<string, unknown> = { ...values };
       if (payload.targetId === undefined || payload.targetId === null) {
         delete payload.targetId;
       }
       if (mode === 'create') {
-        await createMutation.mutateAsync(payload);
+        await createMutation.mutateAsync(payload as Parameters<typeof createMutation.mutateAsync>[0]);
       } else if (data?.id) {
-        await updateMutation.mutateAsync({ id: data.id, values: payload });
+        await updateMutation.mutateAsync({ id: data.id, values: payload as Parameters<typeof updateMutation.mutateAsync>[0]['values'] });
       }
     } finally {
       setConfirmLoading(false);
@@ -95,7 +105,6 @@ const LoginPolicyDrawer: React.FC<LoginPolicyDrawerProps> = ({
       title={mode === 'create' ? t('create') : t('edit')}
       open={open}
       onValuesChange={handleValuesChange}
-      initialValues={mode === 'edit' ? { ...data } : undefined}
       onFinish={handleSubmit}
       submitter={{
         searchConfig: {
@@ -112,68 +121,68 @@ const LoginPolicyDrawer: React.FC<LoginPolicyDrawerProps> = ({
       drawerProps={{
         destroyOnHidden: true,
         onClose: guardClose,
-        size: 520,
+        size: 640,
       }}
-      layout="horizontal"
-      labelCol={{ flex: '0 0 120px' }}
-      wrapperCol={{ flex: 'auto' }}
+      layout="vertical"
     >
-      {/* proto 中 target_id 是 uint32（目标用户ID）；IP/MAC/地区类策略应留空，限制内容填"策略值" */}
-      <ProFormDigit
-        name="targetId"
-        label={t('targetId')}
-        placeholder={t('targetIdPlaceholder')}
-        fieldProps={{
-          precision: 0,
-          min: 0,
-        }}
-      />
+      <div className="space-y-4">
+        {/* 策略规则 */}
+        <div className="rounded-lg border border-slate-200 bg-slate-50/60 p-4 dark:border-[#263349] dark:bg-[#161f30]/60">
+          <div className="grid grid-cols-1 gap-x-4 md:grid-cols-2">
+            <ProFormRadio.Group
+              name="type"
+              label={t('type')}
+              options={getPolicyTypeOptions(t)}
+              rules={[{ required: true, message: t('requiredType') }]}
+              fieldProps={{ optionType: 'button', buttonStyle: 'solid' }}
+            />
 
-      <ProFormSelect
-        name="type"
-        label={t('type')}
-        placeholder={t('typePlaceholder')}
-        options={getPolicyTypeOptions(t)}
-        rules={[{ required: true, message: t('requiredType') }]}
-        fieldProps={{
-          showSearch: true,
-          filterOption: (input: string, option: any) =>
-            (option?.label ?? '').toLowerCase().includes(input.toLowerCase()),
-        }}
-      />
+            <ProFormSelect
+              name="method"
+              label={t('method')}
+              placeholder={t('methodPlaceholder')}
+              options={getPolicyMethodOptions(t)}
+              rules={[{ required: true, message: t('requiredMethod') }]}
+              fieldProps={{
+                showSearch: true,
+                filterOption: (input: string, option?: { label?: string }) =>
+                  String(option?.label ?? '').toLowerCase().includes(input.toLowerCase()),
+              }}
+            />
 
-      <ProFormSelect
-        name="method"
-        label={t('method')}
-        placeholder={t('methodPlaceholder')}
-        options={getPolicyMethodOptions(t)}
-        rules={[{ required: true, message: t('requiredMethod') }]}
-        fieldProps={{
-          showSearch: true,
-          filterOption: (input: string, option: any) =>
-            (option?.label ?? '').toLowerCase().includes(input.toLowerCase()),
-        }}
-      />
+            <ProFormText
+              name="value"
+              label={t('value')}
+              placeholder={t('valuePlaceholder')}
+              rules={[{ required: true, message: t('requiredValue') }]}
+              fieldProps={{ allowClear: true, className: 'font-mono' }}
+            />
 
-      <ProFormText
-        name="value"
-        label={t('value')}
-        placeholder={t('valuePlaceholder')}
-        rules={[{ required: true, message: t('requiredValue') }]}
-        fieldProps={{
-          allowClear: true,
-        }}
-      />
+            {/* proto 中 target_id 是 uint32（目标用户ID）；IP/地区类策略应留空，限制内容填"策略值" */}
+            <ProFormDigit
+              name="targetId"
+              label={t('targetId')}
+              placeholder={t('targetIdPlaceholder')}
+              fieldProps={{
+                precision: 0,
+                min: 0,
+                style: { width: '100%' },
+              }}
+            />
+          </div>
+        </div>
 
-      <ProFormTextArea
-        name="reason"
-        label={t('reason')}
-        placeholder={t('reasonPlaceholder')}
-        fieldProps={{
-          allowClear: true,
-          rows: 3,
-        }}
-      />
+        {/* 原因说明 */}
+        <div className="rounded-lg border border-slate-200 bg-slate-50/60 p-4 dark:border-[#263349] dark:bg-[#161f30]/60">
+          <ProFormTextArea
+            name="reason"
+            label={t('reason')}
+            placeholder={t('reasonPlaceholder')}
+            fieldProps={{ allowClear: true, rows: 3 }}
+            formItemProps={{ className: '!mb-0' }}
+          />
+        </div>
+      </div>
     </DrawerForm>
   );
 };

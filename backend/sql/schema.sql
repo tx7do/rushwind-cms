@@ -583,6 +583,7 @@ CREATE TABLE IF NOT EXISTS "sys_api_audit_logs" (
   "tenant_id" bigint DEFAULT 0,
   "user_id" bigint,
   "username" character varying,
+  "source" character varying,
   "ip_address" character varying,
   "geo_location" jsonb,
   "device_info" jsonb,
@@ -726,6 +727,7 @@ CREATE TABLE IF NOT EXISTS "sys_login_audit_logs" (
   "tenant_id" bigint DEFAULT 0,
   "user_id" bigint,
   "username" character varying,
+  "source" character varying,
   "ip_address" character varying,
   "geo_location" jsonb,
   "session_id" character varying,
@@ -944,8 +946,10 @@ CREATE TABLE IF NOT EXISTS "sys_permission_audit_logs" (
   "created_at" timestamp with time zone,
   "tenant_id" bigint DEFAULT 0,
   "operator_id" bigint,
+  "operator_name" character varying,
   "target_type" character varying,
   "target_id" character varying,
+  "target_name" character varying,
   "action" character varying,
   "old_value" jsonb,
   "new_value" jsonb,
@@ -1522,6 +1526,7 @@ CREATE INDEX IF NOT EXISTS idx_sys_api_audit_logs_tenant_api_created_at ON publi
 CREATE INDEX IF NOT EXISTS idx_sys_api_audit_logs_tenant_created_at ON public.sys_api_audit_logs USING btree (tenant_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_sys_api_audit_logs_tenant_ip_created_at ON public.sys_api_audit_logs USING btree (tenant_id, ip_address, created_at);
 CREATE INDEX IF NOT EXISTS idx_sys_api_audit_logs_tenant_path_method_created_at ON public.sys_api_audit_logs USING btree (tenant_id, path, http_method, created_at);
+CREATE INDEX IF NOT EXISTS idx_sys_api_audit_logs_tenant_source_created_at ON public.sys_api_audit_logs USING btree (tenant_id, source, created_at);
 CREATE INDEX IF NOT EXISTS idx_sys_api_audit_logs_tenant_status_created_at ON public.sys_api_audit_logs USING btree (tenant_id, status_code, success, created_at);
 CREATE INDEX IF NOT EXISTS idx_sys_api_audit_logs_tenant_trace_id ON public.sys_api_audit_logs USING btree (tenant_id, trace_id);
 CREATE INDEX IF NOT EXISTS idx_sys_api_audit_logs_tenant_user_created_at ON public.sys_api_audit_logs USING btree (tenant_id, user_id, created_at);
@@ -1574,6 +1579,7 @@ CREATE INDEX IF NOT EXISTS loginauditlog_ip_address ON public.sys_login_audit_lo
 CREATE INDEX IF NOT EXISTS loginauditlog_ip_address_created_at ON public.sys_login_audit_logs USING btree (ip_address, created_at);
 CREATE INDEX IF NOT EXISTS loginauditlog_request_id ON public.sys_login_audit_logs USING btree (request_id);
 CREATE INDEX IF NOT EXISTS loginauditlog_session_id ON public.sys_login_audit_logs USING btree (session_id);
+CREATE INDEX IF NOT EXISTS loginauditlog_source ON public.sys_login_audit_logs USING btree (source);
 CREATE INDEX IF NOT EXISTS loginauditlog_status ON public.sys_login_audit_logs USING btree (status);
 CREATE INDEX IF NOT EXISTS loginauditlog_tenant_id ON public.sys_login_audit_logs USING btree (tenant_id);
 CREATE INDEX IF NOT EXISTS loginauditlog_tenant_id_created_at ON public.sys_login_audit_logs USING btree (tenant_id, created_at);

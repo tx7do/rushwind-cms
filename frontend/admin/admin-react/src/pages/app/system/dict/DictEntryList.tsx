@@ -10,35 +10,42 @@ import { useTranslation } from 'react-i18next';
 
 import { PaginationQuery } from '@/core';
 import { TABLE } from '@/config/constants';
-import { useProTableScrollY } from '@/hooks/useProTableScrollY';
 import { fetchListDictEntries, useDeleteDictEntry } from '@/api/hooks/dict';
 import { enableBoolOptions, getEnableColor, getEnableLabel, getEntryLabel } from './constants';
 import DictEntryDrawer from './DictEntryDrawer';
 import { usePreferencesStore } from '@/core/preferences/store';
 import { searchOptionRender } from '@/components/common/searchSubmitter';
-import { ColumnSlidersIcon } from '@/components/common/columnSettingIcon';
+import type { dictservicev1_DictType } from '@/api/generated/admin/service/v1';
 
 interface DictEntryListProps {
-  typeId: number | null;
+  typeId: number | string | null;
+  typeInfo?: dictservicev1_DictType | null;
 }
 
 /**
  * 字典条目列表（右侧）
  */
-const DictEntryList: React.FC<DictEntryListProps> = ({ typeId }) => {
+const DictEntryList: React.FC<DictEntryListProps> = ({ typeId, typeInfo }) => {
   const { t } = useTranslation('dict-entry');
   const actionRef = useRef<ActionType>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const tableScrollY = useProTableScrollY(containerRef);
   const queryClient = useQueryClient();
   const { message } = App.useApp();
 
   // 获取当前语言
   const locale = usePreferencesStore((state) => state.preferences.app.locale);
 
+type DictEntryRow = {
+  id?: string;
+  typeId?: string | number;
+  entryValue?: string;
+  numericValue?: number;
+  sortOrder?: number;
+  isEnabled?: boolean;
+  i18n?: Record<string, { description?: string; entryLabel?: string }>;
+};
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerMode, setDrawerMode] = useState<'create' | 'edit'>('create');
-  const [editingEntry, setEditingEntry] = useState<any>(null);
+  const [editingEntry, setEditingEntry] = useState<DictEntryRow | null>(null);
 
   // 当 typeId 变化时自动刷新列表
   useEffect(() => {
@@ -60,7 +67,7 @@ const DictEntryList: React.FC<DictEntryListProps> = ({ typeId }) => {
   });
 
   // 列配置
-  const columns: ProColumns<any>[] = [
+  const columns: ProColumns<DictEntryRow>[] = [
     {
       title: t('entryLabel'),
       dataIndex: 'entryLabel',
@@ -72,18 +79,29 @@ const DictEntryList: React.FC<DictEntryListProps> = ({ typeId }) => {
       title: t('entryValue'),
       dataIndex: 'entryValue',
       width: 150,
+      render: (_, record) => (
+        <span className="font-mono text-xs">{record.entryValue || '-'}</span>
+      ),
     },
     {
       title: t('numericValue'),
       dataIndex: 'numericValue',
       width: 95,
+      align: 'right',
       hideInSearch: true,
+      render: (_, record) => (
+        <span className="font-mono tabular-nums">{record.numericValue ?? '-'}</span>
+      ),
     },
     {
       title: t('sortOrder'),
       dataIndex: 'sortOrder',
       width: 95,
+      align: 'right',
       hideInSearch: true,
+      render: (_, record) => (
+        <span className="font-mono tabular-nums">{record.sortOrder ?? '-'}</span>
+      ),
     },
     {
       title: t('status'),
@@ -94,8 +112,8 @@ const DictEntryList: React.FC<DictEntryListProps> = ({ typeId }) => {
         options: enableBoolOptions(t),
       },
       render: (_, record) => (
-        <Tag color={getEnableColor(record.isEnabled)}>
-          {getEnableLabel(t, record.isEnabled)}
+        <Tag color={getEnableColor(Boolean(record.isEnabled))}>
+          {getEnableLabel(t, Boolean(record.isEnabled))}
         </Tag>
       ),
     },
@@ -136,12 +154,23 @@ const DictEntryList: React.FC<DictEntryListProps> = ({ typeId }) => {
 
   return (
     <>
-      <div ref={containerRef} className="page-container-content" style={{ padding: '0 8px', height: '100%' }}>
+      <div className="page-container-content flex flex-col" style={{ padding: '0 8px', height: '100%' }}>
         {typeId ? (
-          <ListTable<any>
+          <ListTable<DictEntryRow>
             actionRef={actionRef}
             columns={columns}
-            headerTitle={false}
+            headerTitle={
+              typeInfo ? (
+                <span className="flex items-center gap-2">
+                  <span>{typeInfo.typeName}</span>
+                  {typeInfo.typeCode ? (
+                    <span className="rounded bg-blue-500/10 px-1.5 py-0.5 font-mono text-xs font-normal text-blue-500 dark:text-blue-400">
+                      {typeInfo.typeCode}
+                    </span>
+                  ) : null}
+                </span>
+              ) : false
+            }
             params={{ typeId }}
             request={async (params) => {
               const query = new PaginationQuery({
@@ -171,7 +200,7 @@ const DictEntryList: React.FC<DictEntryListProps> = ({ typeId }) => {
             rowKey="id"
             search={{ optionRender: searchOptionRender,
               labelWidth: 'auto',
-              defaultCollapsed: true,
+              defaultCollapsed: false, collapseRender: false,
             }}
             pagination={{
               defaultPageSize: TABLE.DEFAULT_PAGE_SIZE,
@@ -182,8 +211,7 @@ const DictEntryList: React.FC<DictEntryListProps> = ({ typeId }) => {
               <TableExportButton key="export" fetcher={fetchListDictEntries} columns={columns} filename="dict-entries" />,
               <Button
                 key="create"
-                color="primary"
-                variant="outlined"
+                type="primary"
                 icon={<PlusOutlined />}
                 onClick={() => {
                   setEditingEntry(null);
@@ -195,15 +223,14 @@ const DictEntryList: React.FC<DictEntryListProps> = ({ typeId }) => {
               </Button>,
             ]}
             options={{
-              density: true,
-              fullScreen: true,
-              setting: { settingIcon: <ColumnSlidersIcon /> },
+              density: false,
+              fullScreen: false,
+              setting: false,
               reload: true,
             }}
             size="small"
             bordered
             cardBordered={false}
-            scroll={{ y: tableScrollY }}
           />
         ) : (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%' }}>

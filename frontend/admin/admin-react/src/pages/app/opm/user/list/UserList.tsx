@@ -8,13 +8,15 @@ import { EditOutlined, DeleteOutlined, PlusOutlined, InfoCircleOutlined, LockOut
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
+import type { identityservicev1_User } from '@/api/generated/admin/service/v1';
 
 import { PaginationQuery } from '@/core';
 import { TABLE } from '@/config/constants';
-import { useProTableScrollY } from '@/hooks/useProTableScrollY';
 import { useMutation } from '@tanstack/react-query';
 import { apiClient } from '@/api/client';
 import { fetchListUsers, useDeleteUser } from '@/api/hooks/user';
+import { fetchListRoles } from '@/api/hooks/role';
+import { fetchListPositions } from '@/api/hooks/position';
 import { useUserStore } from '@/stores/user';
 import { parseResourceHiddenFields } from '@/core/access';
 import { getUserStatusMap, getUserStatusOptions } from '../constants';
@@ -33,15 +35,15 @@ interface UserListProps {
 const UserList: React.FC<UserListProps> = ({ tenantId, orgUnitId }) => {
   const { t } = useTranslation('user');
   const actionRef = useRef<ActionType>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const tableScrollY = useProTableScrollY(containerRef);
   const queryClient = useQueryClient();
   const { message } = App.useApp();
 
   const navigate = useNavigate();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerMode, setDrawerMode] = useState<'create' | 'edit'>('create');
-  const [editingUser, setEditingUser] = useState<any>(null);
+  const [editingUser, setEditingUser] = useState<identityservicev1_User | null>(null);
+  const [roleOptions, setRoleOptions] = useState<{ label: string; value: string }[]>([]);
+  const [positionOptions, setPositionOptions] = useState<{ label: string; value: string }[]>([]);
 
   const statusMap = getUserStatusMap(t);
 
@@ -53,6 +55,50 @@ const UserList: React.FC<UserListProps> = ({ tenantId, orgUnitId }) => {
   useEffect(() => {
     actionRef.current?.reload();
   }, [tenantId, orgUnitId]);
+
+  // 加载角色、职位筛选下拉选项（跟随当前租户：平台侧查系统级，租户侧查租户内）
+  useEffect(() => {
+    const isTenant = tenantId != null && tenantId !== '' && tenantId !== '0';
+    fetchListRoles(
+      new PaginationQuery({
+        paging: { page: 1, pageSize: 200 },
+        formValues: isTenant
+          ? { status: 'ON', type: 'TENANT', tenant_id: tenantId }
+          : { status: 'ON', type: 'SYSTEM' },
+      }),
+    )
+      .then((res) => {
+        setRoleOptions(
+          (res?.items || []).map((item) => ({
+            label: item.name || item.code || String(item.id),
+            value: String(item.id),
+          })),
+        );
+      })
+      .catch((err) => {
+        console.error('Failed to load role options for user search:', err);
+        setRoleOptions([]);
+      });
+
+    fetchListPositions(
+      new PaginationQuery({
+        paging: { page: 1, pageSize: 200 },
+        formValues: isTenant ? { status: 'ON', tenant_id: tenantId } : { status: 'ON' },
+      }),
+    )
+      .then((res) => {
+        setPositionOptions(
+          (res?.items || []).map((item) => ({
+            label: item.name || item.code || String(item.id),
+            value: String(item.id),
+          })),
+        );
+      })
+      .catch((err) => {
+        console.error('Failed to load position options for user search:', err);
+        setPositionOptions([]);
+      });
+  }, [tenantId]);
 
   // 删除 mutation
   const deleteMutation = useDeleteUser({
@@ -82,82 +128,158 @@ const UserList: React.FC<UserListProps> = ({ tenantId, orgUnitId }) => {
 
   // 列配置
 
-  const columns: ProColumns<any>[] = ([
+  const columns: ProColumns<identityservicev1_User>[] = ([
     {
       title: t('username'),
       dataIndex: 'username',
-      width: 120,
+      width: 150,
       fixed: 'left',
+      ellipsis: true,
+      render: (_, record) =>
+        record.username ? (
+          <button
+            type="button"
+            className="cursor-pointer border-0 bg-transparent p-0 font-mono text-xs font-medium text-blue-600 transition-colors hover:underline dark:text-blue-400"
+            onClick={() => navigate(`/opm/users/detail/${record.id}`)}
+          >
+            {record.username}
+          </button>
+        ) : (
+          <span className="text-slate-400">-</span>
+        ),
     },
     {
       title: t('realname'),
       dataIndex: 'realname',
-      width: 130,
+      width: 110,
+      ellipsis: true,
+      render: (_, record) =>
+        record.realname ? (
+          <span>{record.realname}</span>
+        ) : (
+          <span className="text-slate-400">-</span>
+        ),
     },
     {
       title: t('nickname'),
       dataIndex: 'nickname',
-      width: 100,
+      width: 120,
+      ellipsis: true,
+      render: (_, record) =>
+        record.nickname ? (
+          <span>{record.nickname}</span>
+        ) : (
+          <span className="text-slate-400">-</span>
+        ),
     },
     {
       title: t('email'),
       dataIndex: 'email',
-      width: 160,
+      width: 190,
+      ellipsis: true,
+      render: (_, record) =>
+        record.email ? (
+          <span className="font-mono text-xs">{record.email}</span>
+        ) : (
+          <span className="text-slate-400">-</span>
+        ),
     },
     {
       title: t('mobile'),
       dataIndex: 'mobile',
       width: 130,
+      render: (_, record) =>
+        record.mobile ? (
+          <span className="font-mono text-xs tabular-nums">{record.mobile}</span>
+        ) : (
+          <span className="text-slate-400">-</span>
+        ),
     },
     {
       title: t('orgUnitIds'),
       dataIndex: 'orgUnitNames',
       width: 130,
       hideInSearch: true,
-      render: (_, record) => (
-        <span>
-          {(record.orgUnitNames || []).map((name: string, idx: number) => (
-            <Tag key={idx} style={{ marginBottom: 2 }}>
-              {name}
-            </Tag>
-          ))}
-        </span>
-      ),
+      render: (_, record) => {
+        const names: string[] = record.orgUnitNames || [];
+        if (names.length === 0) return <span className="text-slate-400">-</span>;
+        return (
+          <div className="flex flex-wrap gap-1">
+            {names.map((name, idx) => (
+              <Tag key={idx} className="!m-0">
+                {name}
+              </Tag>
+            ))}
+          </div>
+        );
+      },
     },
     {
       title: t('positionIds'),
       dataIndex: 'positionNames',
       width: 130,
       hideInSearch: true,
-      render: (_, record) => (
-        <span>
-          {(record.positionNames || []).map((name: string, idx: number) => (
-            <Tag key={idx} color="blue" style={{ marginBottom: 2 }}>
-              {name}
-            </Tag>
-          ))}
-        </span>
-      ),
+      render: (_, record) => {
+        const names: string[] = record.positionNames || [];
+        if (names.length === 0) return <span className="text-slate-400">-</span>;
+        return (
+          <div className="flex flex-wrap gap-1">
+            {names.map((name, idx) => (
+              <Tag key={idx} color="blue" className="!m-0">
+                {name}
+              </Tag>
+            ))}
+          </div>
+        );
+      },
     },
     {
       title: t('roleIds'),
       dataIndex: 'roleNames',
       width: 120,
       hideInSearch: true,
-      render: (_, record) => (
-        <span>
-          {(record.roleNames || []).map((name: string, idx: number) => (
-            <Tag key={idx} color="purple" style={{ marginBottom: 2 }}>
-              {name}
-            </Tag>
-          ))}
-        </span>
-      ),
+      render: (_, record) => {
+        const names: string[] = record.roleNames || [];
+        if (names.length === 0) return <span className="text-slate-400">-</span>;
+        return (
+          <div className="flex flex-wrap gap-1">
+            {names.map((name, idx) => (
+              <Tag key={idx} color="purple" className="!m-0">
+                {name}
+              </Tag>
+            ))}
+          </div>
+        );
+      },
+    },
+    {
+      title: t('roleIds'),
+      dataIndex: 'role_id',
+      hideInTable: true,
+      valueType: 'select',
+      fieldProps: {
+        options: roleOptions,
+        showSearch: true,
+        allowClear: true,
+        optionFilterProp: 'label',
+      },
+    },
+    {
+      title: t('positionIds'),
+      dataIndex: 'position_id',
+      hideInTable: true,
+      valueType: 'select',
+      fieldProps: {
+        options: positionOptions,
+        showSearch: true,
+        allowClear: true,
+        optionFilterProp: 'label',
+      },
     },
     {
       title: t('status'),
       dataIndex: 'status',
-      width: 95,
+      width: 90,
       valueType: 'select',
       fieldProps: {
         options: getUserStatusOptions(t),
@@ -165,35 +287,49 @@ const UserList: React.FC<UserListProps> = ({ tenantId, orgUnitId }) => {
       render: (_, record) => {
         const status = record.status as string;
         const config = statusMap[status] || { text: status, color: 'default' };
-        return <Tag color={config.color}>{config.text}</Tag>;
+        return status ? <Tag color={config.color}>{config.text}</Tag> : <span className="text-slate-400">-</span>;
       },
     },
     {
       title: t('lastLoginAt'),
       dataIndex: 'lastLoginAt',
-      width: 160,
+      width: 168,
       hideInSearch: true,
-      render: (_, record) => {
-        if (!record.lastLoginAt) return '-';
-        return formatTimestamp(record.lastLoginAt);
-      },
+      render: (_, record) =>
+        record.lastLoginAt ? (
+          <span className="font-mono text-xs tabular-nums">
+            {formatTimestamp(record.lastLoginAt)}
+          </span>
+        ) : (
+          <span className="text-slate-400">-</span>
+        ),
     },
     {
       title: t('createdAt'),
       dataIndex: 'createdAt',
-      width: 160,
+      width: 168,
       hideInSearch: true,
-      render: (_, record) => {
-        if (!record.createdAt) return '-';
-        return formatTimestamp(record.createdAt);
-      },
+      render: (_, record) =>
+        record.createdAt ? (
+          <span className="font-mono text-xs tabular-nums">
+            {formatTimestamp(record.createdAt)}
+          </span>
+        ) : (
+          <span className="text-slate-400">-</span>
+        ),
     },
     {
       title: t('remark'),
       dataIndex: 'remark',
-      width: 200,
+      width: 180,
       hideInSearch: true,
       ellipsis: true,
+      render: (_, record) =>
+        record.remark ? (
+          <span>{record.remark}</span>
+        ) : (
+          <span className="text-slate-400">-</span>
+        ),
     },
     {
       title: t('action'),
@@ -250,7 +386,7 @@ const UserList: React.FC<UserListProps> = ({ tenantId, orgUnitId }) => {
         />
       ),
     },
-  ] satisfies ProColumns<any>[]).filter((col) => {
+  ] satisfies ProColumns<identityservicev1_User>[]).filter((col) => {
     const key = typeof col.dataIndex === 'string' ? col.dataIndex : undefined;
     return !key || !userHiddenFields.has(key);
   });
@@ -258,17 +394,16 @@ const UserList: React.FC<UserListProps> = ({ tenantId, orgUnitId }) => {
   return (
     <>
       <div
-        ref={containerRef}
-        className="page-container-content"
+        className="page-container-content flex flex-col"
         style={{ padding: '0 8px', height: '100%' }}
       >
-        <ListTable<any>
+        <ListTable<identityservicev1_User>
           actionRef={actionRef}
           columns={columns}
           headerTitle={false}
           params={{ tenantId, orgUnitId }}
           request={async (params) => {
-            const formValues: Record<string, any> = {
+            const formValues: Record<string, unknown> = {
               ...Object.fromEntries(
                 Object.entries(params).filter(
                   ([key]) => !['current', 'pageSize', 'tenantId', 'orgUnitId'].includes(key),
@@ -298,10 +433,10 @@ const UserList: React.FC<UserListProps> = ({ tenantId, orgUnitId }) => {
               total: Number(response.total ?? 0),
               success: true,
             };
-          
-}}
+          }}
           rowKey="id"
-          search={{ optionRender: searchOptionRender,
+          search={{
+            optionRender: searchOptionRender,
             labelWidth: 'auto',
             defaultCollapsed: true,
           }}
@@ -314,8 +449,7 @@ const UserList: React.FC<UserListProps> = ({ tenantId, orgUnitId }) => {
             <TableExportButton key="export" fetcher={fetchListUsers} columns={columns} filename="users" />,
             <Button
               key="create"
-              color="primary"
-              variant="outlined"
+              type="primary"
               icon={<PlusOutlined />}
               onClick={() => {
                 setEditingUser(null);
@@ -335,7 +469,6 @@ const UserList: React.FC<UserListProps> = ({ tenantId, orgUnitId }) => {
           size="small"
           bordered
           cardBordered={false}
-          scroll={{ y: tableScrollY }}
         />
       </div>
 
@@ -361,12 +494,13 @@ export default UserList;
 /**
  * 格式化 wellKnownTimestamp（秒级或毫秒级时间戳）
  */
-function formatTimestamp(ts: any): string {
+function formatTimestamp(ts: unknown): string {
   if (!ts) return '-';
   let ms: number;
-  if (typeof ts === 'object' && ts.seconds !== undefined) {
+  if (typeof ts === 'object' && ts !== null && 'seconds' in ts && (ts as { seconds?: unknown }).seconds !== undefined) {
+    const obj = ts as { seconds?: string | number; nanos?: number };
     // protobuf Timestamp: { seconds: string|number, nanos?: number }
-    ms = Number(ts.seconds) * 1000 + Math.floor((ts.nanos || 0) / 1e6);
+    ms = Number(obj.seconds) * 1000 + Math.floor((obj.nanos || 0) / 1e6);
   } else if (typeof ts === 'number') {
     ms = ts > 1e12 ? ts : ts * 1000;
   } else if (typeof ts === 'string') {

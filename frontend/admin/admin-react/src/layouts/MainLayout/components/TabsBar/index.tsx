@@ -1,12 +1,10 @@
 import React, { useMemo, useState, useCallback, useEffect } from 'react';
-import { Tabs, Dropdown, Button, Space, type MenuProps, type TabsProps } from 'antd';
+import { Tabs, Dropdown, Button, Space, Tooltip, type MenuProps, type TabsProps } from 'antd';
 import { useLocation, useNavigate, useMatches } from 'react-router-dom';
 import {
   CloseOutlined,
   PushpinOutlined,
   PushpinFilled,
-  FullscreenOutlined,
-  FullscreenExitOutlined,
   ReloadOutlined,
   ExportOutlined,
   LeftOutlined,
@@ -14,6 +12,8 @@ import {
   CloseCircleOutlined,
   DownOutlined,
 } from '@ant-design/icons';
+// 最大化/还原与顶栏、ProTable 统一用括号风格图标（FullscreenOutlined 是四角箭头，不统一）
+import { MaximizeBracketsIcon, MinimizeBracketsIcon } from '../HeaderContent';
 import { usePreferencesStore } from '@/core/preferences/store';
 import { useTabsStore } from '@/stores/tabs';
 import { useI18n } from '@/core/i18n';
@@ -148,7 +148,12 @@ export const Index = () => {
 
   // 当前标签
   const currentTab = useMemo(() => {
-    const lastMatch = matches.at(-1) as any;
+    const lastMatch = matches.at(-1) as
+      | {
+          handle?: { title?: string; icon?: string; hideInTab?: boolean };
+          data?: { title?: string; icon?: string; hideInTab?: boolean };
+        }
+      | undefined;
     const rawTitle = lastMatch?.handle?.title || lastMatch?.data?.title || t('unknownPage');
 
     // 翻译标题
@@ -159,8 +164,6 @@ export const Index = () => {
 
     // 获取 hideInTab 配置
     const hideInTab = lastMatch?.handle?.hideInTab || lastMatch?.data?.hideInTab || false;
-
-    console.log('TabsBar - currentTab:', { rawTitle, title, icon, hideInTab, handle: lastMatch?.handle });
 
     return {
       key: location.pathname,
@@ -177,7 +180,6 @@ export const Index = () => {
   useEffect(() => {
     // 如果路由配置了 hideInTab，则不添加到标签页
     if (currentTab.hideInTab) {
-      console.log('TabsBar - skip tab (hideInTab):', currentTab.key);
       return;
     }
     addTab(currentTab);
@@ -207,7 +209,7 @@ export const Index = () => {
     return tabs.map((tab) => ({
       key: tab.key,
       label: (
-        <span className="tabsbar-tab-label">
+        <span className="tabsbar-tab-label" data-pinned={tab.pinned ? 'true' : undefined}>
           {tabbarConfig.showIcon && tab.icon && (
             <span className="tabsbar-tab-icon" style={{ marginRight: 4 }}>
               {getIconFromName(tab.icon)}
@@ -218,7 +220,7 @@ export const Index = () => {
       ),
       closable: tab.closable,
     }));
-  }, [tabs, tabbarConfig.showIcon, i18n.language, translateTitle]);
+  }, [tabs, tabbarConfig.showIcon]);
 
   // 处理标签切换
   const handleTabChange = useCallback(
@@ -283,18 +285,17 @@ export const Index = () => {
         icon: <ReloadOutlined />,
         onClick: () => {
           reloadTab(contextMenuTabKey);
-          // 触发页面刷新
+          // 触发 SPA 页面刷新（与 moreMenuItems 保持一致）
           if (contextMenuTabKey === location.pathname) {
-            // 刷新当前页面
-            window.location.reload();
+            triggerPageRefresh();
           }
         },
       },
       {
         key: 'maximize',
-        label: t('tabs.maximize'),
-        icon: <FullscreenOutlined />,
-        // 最大化功能后续实现
+        label: isFullscreen ? t('tabs.exitMaximize') : t('tabs.maximize'),
+        icon: isFullscreen ? <MinimizeBracketsIcon /> : <MaximizeBracketsIcon />,
+        onClick: () => toggleFullscreen(),
       },
       {
         key: 'newWindow',
@@ -356,10 +357,13 @@ export const Index = () => {
   }, [
     contextMenuTabKey,
     tabs,
+    isFullscreen,
     t,
     handleTabRemove,
     togglePinTab,
+    toggleFullscreen,
     reloadTab,
+    triggerPageRefresh,
     closeLeftTabs,
     closeRightTabs,
     closeOtherTabs,
@@ -396,7 +400,7 @@ export const Index = () => {
       {
         key: 'maximize',
         label: isFullscreen ? t('tabs.exitMaximize') : t('tabs.maximize'),
-        icon: isFullscreen ? <FullscreenExitOutlined /> : <FullscreenOutlined />,
+        icon: isFullscreen ? <MinimizeBracketsIcon /> : <MaximizeBracketsIcon />,
         onClick: () => toggleFullscreen(),
       },
       // 4. 重新加载
@@ -483,11 +487,14 @@ export const Index = () => {
 
   // 自定义渲染 TabBar，添加右键菜单和拖拽功能
   const renderTabBar: TabsProps['renderTabBar'] = useCallback(
-    (props: any, DefaultTabBar: React.ComponentType<any>) => {
+    (props, DefaultTabBar) => {
       // 如果启用了拖拽，添加拖拽相关的事件处理
       if (tabbarConfig.draggable) {
+        const DraggableTabBar = DefaultTabBar as React.ComponentType<
+          typeof props & React.HTMLAttributes<HTMLElement>
+        >;
         return (
-          <DefaultTabBar
+          <DraggableTabBar
             {...props}
             onDragStart={(e: React.DragEvent) => {
               const target = e.target as HTMLElement;
@@ -581,10 +588,10 @@ export const Index = () => {
       className={tabbarClassName}
       style={{
         height: tabbarConfig.height,
-        borderBottom: '1px solid var(--ant-color-border)',
+        borderBottom: '1px solid var(--ant-color-border-secondary)',
         backgroundColor: 'var(--app-bg-nav, var(--ant-color-bg-container))',
         display: 'flex',
-        alignItems: 'center',
+        alignItems: tabbarConfig.styleType === 'chrome' ? 'flex-end' : 'center',
         padding: '0 8px',
         flexShrink: 0,
       }}
@@ -609,7 +616,14 @@ export const Index = () => {
       />
 
       {/* 右侧操作按钮 */}
-      <Space size={4} style={{ marginLeft: 8, flexShrink: 0 }}>
+      <Space
+        size={4}
+        style={{
+          marginLeft: 8,
+          flexShrink: 0,
+          alignSelf: 'center',
+        }}
+      >
         {/* 更多按钮（下拉菜单） */}
         {tabbarConfig.showMore && (
           <Dropdown menu={{ items: moreMenuItems }} trigger={['click']} placement="bottomRight">
@@ -617,6 +631,7 @@ export const Index = () => {
               type="text"
               size="small"
               icon={<DownOutlined />}
+              aria-label={t('tabs.more', { defaultValue: 'More tab actions' })}
               style={{
                 color: 'var(--ant-color-text-secondary)',
               }}
@@ -626,16 +641,18 @@ export const Index = () => {
 
         {/* 最大化按钮 */}
         {tabbarConfig.showMaximize && widgetConfig.fullscreen && (
-          <Button
-            type="text"
-            size="small"
-            icon={isFullscreen ? <FullscreenExitOutlined /> : <FullscreenOutlined />}
-            onClick={toggleFullscreen}
-            style={{
-              color: 'var(--ant-color-text-secondary)',
-            }}
-            title={isFullscreen ? t('tabs.exitMaximize') : t('tabs.maximize')}
-          />
+          <Tooltip title={isFullscreen ? t('tabs.exitMaximize') : t('tabs.maximize')}>
+            <Button
+              type="text"
+              size="small"
+              icon={isFullscreen ? <MinimizeBracketsIcon /> : <MaximizeBracketsIcon />}
+              aria-label={isFullscreen ? t('tabs.exitMaximize') : t('tabs.maximize')}
+              onClick={toggleFullscreen}
+              style={{
+                color: 'var(--ant-color-text-secondary)',
+              }}
+            />
+          </Tooltip>
         )}
       </Space>
     </div>

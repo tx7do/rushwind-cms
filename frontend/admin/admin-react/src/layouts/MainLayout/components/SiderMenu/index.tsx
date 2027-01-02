@@ -1,5 +1,5 @@
 import { useMemo, useCallback, useState } from 'react';
-import { Menu } from 'antd';
+import { Menu, type MenuProps } from 'antd';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 
@@ -8,8 +8,17 @@ import { getIconFromName } from '../../utils/iconResolver';
 import ControlPanel from './ControlPanel';
 import './SiderMenu.style.less';
 
+interface SiderMenuItem {
+  path?: string;
+  key?: string;
+  icon?: string;
+  name?: string;
+  label?: string;
+  children?: SiderMenuItem[];
+}
+
 interface SiderMenuProps {
-  menuData: any[];
+  menuData: SiderMenuItem[];
   isMobile: boolean;
   isDark: boolean;
   openKeys: string[];
@@ -26,7 +35,7 @@ export const Index = ({
   onOpenChange,
 }: SiderMenuProps) => {
   const navigate = useNavigate();
-  const { i18n, t } = useTranslation();
+  const { t } = useTranslation();
   const { t: tRoutes } = useTranslation('routes');
 
   const preferences = usePreferencesStore((state) => state.preferences);
@@ -70,16 +79,16 @@ export const Index = ({
       return t(label, label);
     };
 
-    const transformItem = (items: any[]): any[] => {
+    const transformItem = (items: SiderMenuItem[]): NonNullable<MenuProps['items']> => {
       return items.map((item) => ({
-        key: item.path || item.key,
+        key: item.path || item.key || '',
         icon: getIconFromName(item.icon),
         label: translateLabel(item.name || item.label), // 翻译标题
         children: item.children ? transformItem(item.children) : undefined,
       }));
     };
     return transformItem(menuData);
-  }, [menuData, t, i18n.language]); // 添加 i18n.language 依赖，语言切换时重新翻译
+  }, [menuData, t, tRoutes]);
 
   // 菜单点击
   const handleMenuClick = useCallback(
@@ -155,7 +164,14 @@ export const Index = ({
         display: 'flex',
         flexDirection: 'column',
         backgroundColor: 'var(--app-bg-nav, var(--ant-color-bg-container))',
-        borderRight: '1px solid var(--ant-color-border)',
+        borderRight: '1px solid var(--ant-color-border-secondary)',
+        // expandOnHover 浮出覆盖内容区时补右侧投影，明确浮层层级（docs/design-language.md §2.6）
+        boxShadow:
+          expandOnHover && !isCollapsed
+            ? isDark
+              ? '8px 0 24px rgba(0, 0, 0, 0.45)'
+              : '6px 0 20px rgba(0, 0, 0, 0.08)'
+            : 'none',
         transition: siderMotion,
         flexShrink: 0,
         overflow: 'hidden',
@@ -166,10 +182,13 @@ export const Index = ({
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
     >
-      {/* Logo 区域 */}
+      {/* Logo 区域：与顶栏等高 50px 对齐，底部发丝线与顶栏底线贯通 */}
       <div
+        role="button"
+        tabIndex={0}
+        aria-label={preferences.app.name || 'Home'}
         style={{
-          height: 56,
+          height: 50,
           display: 'flex',
           alignItems: 'center',
           // 折叠时把左右内距收到 8px（48 - 32 图标 = 16），图标正好落在轨道正中；
@@ -179,9 +198,16 @@ export const Index = ({
           cursor: 'pointer',
           flexShrink: 0,
           overflow: 'hidden',
+          borderBottom: '1px solid var(--ant-color-border-secondary)',
           transition: siderPaddingMotion,
         }}
         onClick={() => navigate('/')}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            navigate('/');
+          }
+        }}
       >
         {preferences.logo.enable && (
           <img
@@ -236,7 +262,7 @@ export const Index = ({
 
       {/* 底部控制面板 */}
       <ControlPanel
-        collapsed={sidebarCollapsed}
+        collapsed={isCollapsed}
         isDark={isDark}
         expandOnHover={expandOnHover}
         onToggleExpandOnHover={handleToggleExpandOnHover}

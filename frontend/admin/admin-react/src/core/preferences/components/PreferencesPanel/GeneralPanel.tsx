@@ -3,6 +3,7 @@ import { Select, Switch } from 'antd';
 import { useTranslation } from 'react-i18next';
 import { usePreferencesStore } from '../../store';
 import type { SupportedLanguagesType } from '../../types';
+import { localeOptions } from '@/locales';
 import './GeneralPanel.style.less';
 
 /** 页面切换动画选项 */
@@ -13,11 +14,11 @@ const TRANSITION_OPTIONS = [
   { label: 'general.transitions.fadeUp', value: 'fade-up', icon: '⬆️' },
 ];
 
-/** 语言选项 */
-const LANGUAGE_OPTIONS = [
-  { label: 'general.languages.zhCN', value: 'zh-CN' },
-  { label: 'general.languages.enUS', value: 'en-US' },
-];
+/** 语言选项（单一事实源：@/locales localeOptions，母语名不随界面语言变化） */
+const LANGUAGE_OPTIONS = localeOptions.map((opt) => ({
+  label: `${opt.flag ? `${opt.flag} ` : ''}${opt.label}`,
+  value: opt.value,
+}));
 
 export const GeneralPanel: React.FC = () => {
   const { preferences, setPreferences } = usePreferencesStore();
@@ -36,7 +37,7 @@ export const GeneralPanel: React.FC = () => {
           <span>{t('general.language')}</span>
           <Select
             value={preferences.app.locale}
-            options={LANGUAGE_OPTIONS.map((opt) => ({ ...opt, label: t(opt.label) }))}
+            options={LANGUAGE_OPTIONS}
             onChange={handleLanguageChange}
             style={{ width: 200 }}
           />

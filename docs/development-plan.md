@@ -127,6 +127,42 @@
   门 401 全过、认证门后的一切请求在 redact 阶段 panic 且 handler 未执行——
   Redis 零痕迹实证）；新闸门的运行期验证由活 Redis 单测承担，e2e 全绿仍待
   上游 redact 决策。
+- **2027-01-02 契约批次刷新**：接受上游 vintage 至 a4cc5eeb（108 提交，纯增量，
+  buf breaking 先绿再同步）。契约面 8 文件：audit 两日志（api/login）各 +source
+  （来源端 admin/app）；permission_audit 补 operatorName / targetName 对齐；
+  notify 通知租户订阅（EventType +QUOTA_EXCEEDED / POST_PUBLISHED /
+  POST_UPDATED / PAGE_PUBLISHED / PAGE_UPDATED；notification_channel
+  +tenant_id；notification_rule +tenant_id / channel_id / webhook 四件套 /
+  sms_template_code / user_ids / emails / phones；SendDirectNotificationRequest
+  +规则级渠道参数与 rule_id）；policy_evaluation_log +ResolvePermissionPolicyByRoute
+  （gRPC-only，core 侧留 tonic 默认 unimplemented，随策略评估批次落地）；
+  stats 看板 +total_views / published_post_count 与 AI 用量 / API 调用趋势
+  累计字段。同步源改从上游 git blob 直取（上游仓 core.autocrlf=true 导致工作
+  区 proto 为 CRLF 污染，blob 真值为 LF；按 EOL 归一化比对 209/209 零内容
+  差异；本地 --check 的上游漂移告警仅为该 CRLF 噪声，CI 无源仓自跳过）。
+  领域行为随批移植（仅已落地 Rust 面）：stats 看板两新标量
+  （published_post_count = POST_STATUS_PUBLISHED 计数；total_views =
+  interaction_counters metric=3 VIEW 口径，与互动分布同源）+ 单测；黄金 DDL
+  审计表对齐（sys_api_audit_logs / sys_login_audit_logs +source 列与
+  idx_sys_api_audit_logs_tenant_source_created_at / loginauditlog_source 索引；
+  sys_permission_audit_logs +operator_name / target_name），gen-entities
+  重生成三实体；api / login / permission 三审计服务读写映射补齐新列并补断言。
+  notify 域 Rust 尚无实现，契约新增随通知批次落地；本批未镜像上游纯 Go 领域
+  实现（108 提交中的安全修复、i18n 14 语后端、订阅 / 审计 producer 接线、
+  flow v2 / MFA / quota / backup 等特性按既有节奏随各自特性批次推进）。
+  五前端快照整树重同步（admin 1625 / react 427 / vue 480 / taro 357 /
+  flutter_app 318 上游文件），双清单重钉；品牌表随上游「产品名归一 GoWind
+  Content Hub + i18n 扩至 14 语」扩充：admin auth.json 14 语系统标题/版权行
+  （zh-CN 风行内容中枢→锐风内容中枢）、backup.json 14 语对象存储前缀
+  （gowind-cms/→rushwind-cms/）、UserLayout 页眉字标 GOWIND→RUSHWIND；
+  react / taro messages 与 vue locales 覆盖 14/15 语（新增 Go + React / Vue /
+  Taro → Rust + … 与版权行 Team / -Team / Tim / Equipe / Команда 五变体）、
+  flutter arb + generated 14 语循环；两份 brand/README 登记更新。验证：buf
+  breaking 绿、proto 门零漂移（blob 源）、cargo fmt --check 绿、clippy
+  --workspace --all-targets -D warnings 绿、workspace 708 测试绿（stats 单测
+  扩至 17 标量 + 审计映射断言）、五快照门绿（MANIFEST 一致）。E2E 未重跑
+  （本机未起 PG/Redis 三服务；proto 无新 HTTP 路由、proxies 表零差异，既有
+  redact 瘫痪基线未受本批影响）。
 
 ## 4. 分阶段计划
 

@@ -1,9 +1,10 @@
 import { useRef, useState } from 'react';
+import type { contentservicev1_ContentModel } from '@/api/generated/admin/service/v1';
 import type { ProColumns, ActionType } from '@ant-design/pro-components';
 import TableExportButton from '@/components/common/TableExportButton';
 import ListTable from '@/components/common/ListTable';
 import TableActions from '@/components/common/TableActions';
-import { Button, App } from 'antd';
+import { Button, Typography, App } from 'antd';
 import { EditOutlined, DeleteOutlined, PlusOutlined } from '@ant-design/icons';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
@@ -11,7 +12,6 @@ import dayjs from 'dayjs';
 
 import { PaginationQuery } from '@/core';
 import { TABLE } from '@/config/constants';
-import { useProTableScrollY } from '@/hooks/useProTableScrollY';
 import {
   fetchListContentModels,
   useDeleteContentModel,
@@ -24,13 +24,11 @@ import ContentModelDrawer from './ContentModelDrawer';
 const ContentModelList = () => {
   const { t } = useTranslation('content-model');
   const actionRef = useRef<ActionType>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const tableScrollY = useProTableScrollY(containerRef);
   const queryClient = useQueryClient();
   const { message } = App.useApp();
 
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [editingRow, setEditingRow] = useState<any>(null);
+  const [editingRow, setEditingRow] = useState<contentservicev1_ContentModel | null>(null);
 
   const deleteMutation = useDeleteContentModel({
     onSuccess: () => {
@@ -43,31 +41,114 @@ const ContentModelList = () => {
     },
   });
 
-  const columns: ProColumns<any>[] = [
+  const columns: ProColumns<contentservicev1_ContentModel>[] = [
     {
       title: t('name'),
       dataIndex: 'name',
+      width: 220,
+      ellipsis: true,
+      fieldProps: {
+        placeholder: t('name'),
+        allowClear: true,
+      },
+      render: (_, record) => (
+        <a
+          onClick={() => {
+            setEditingRow(record);
+            setDrawerOpen(true);
+          }}
+          style={{
+            color: 'var(--gowind-primary-text)',
+            cursor: 'pointer',
+            fontWeight: 500,
+            textDecoration: 'none',
+            transition: 'color 0.15s',
+          }}
+          onMouseEnter={(e) => {
+            e.currentTarget.style.color = 'var(--ant-color-primary-hover)';
+            e.currentTarget.style.textDecoration = 'underline';
+          }}
+          onMouseLeave={(e) => {
+            e.currentTarget.style.color = 'var(--gowind-primary-text)';
+            e.currentTarget.style.textDecoration = 'none';
+          }}
+        >
+          {record.name || '—'}
+        </a>
+      ),
     },
     {
       title: t('code'),
       dataIndex: 'code',
+      width: 220,
+      ellipsis: true,
+      fieldProps: {
+        placeholder: t('code'),
+        allowClear: true,
+      },
+      render: (_, record) =>
+        record.code ? (
+          <Typography.Text
+            copyable={{ text: record.code }}
+            ellipsis={{ tooltip: record.code }}
+            style={{
+              color: 'var(--ant-color-text-secondary)',
+              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+              fontSize: 12,
+              maxWidth: '100%',
+            }}
+          >
+            {record.code}
+          </Typography.Text>
+        ) : (
+          <span style={{ color: 'var(--ant-color-text-quaternary)' }}>—</span>
+        ),
     },
     {
       title: t('description'),
       dataIndex: 'description',
       ellipsis: true,
+      fieldProps: {
+        placeholder: t('description'),
+        allowClear: true,
+      },
       render: (_, record) => {
-        const text = String(record.description ?? '');
-        return text.length > 50 ? `${text.slice(0, 50)}...` : text;
+        const text = String(record.description ?? '').trim();
+        return text ? (
+          <span style={{ color: 'var(--ant-color-text-secondary)' }}>
+            {text.length > 60 ? `${text.slice(0, 60)}…` : text}
+          </span>
+        ) : (
+          <span style={{ color: 'var(--ant-color-text-quaternary)' }}>—</span>
+        );
       },
     },
     {
       title: t('createdAt'),
       dataIndex: 'createdAt',
       search: false,
-      width: 160,
-      render: (_, record) =>
-        record.createdAt ? dayjs(record.createdAt).format('YYYY-MM-DD HH:mm') : '',
+      width: 155,
+      render: (_, record) => {
+        if (!record.createdAt) {
+          return <span style={{ color: 'var(--ant-color-text-quaternary)' }}>—</span>;
+        }
+        const d = dayjs(record.createdAt);
+        // 过滤零值时间戳导致的 1970-01-01 占位日期
+        if (!d.isValid() || d.year() <= 1970) {
+          return <span style={{ color: 'var(--ant-color-text-quaternary)' }}>—</span>;
+        }
+        return (
+          <span
+            style={{
+              color: 'var(--ant-color-text-secondary)',
+              fontSize: 13,
+              fontVariantNumeric: 'tabular-nums',
+            }}
+          >
+            {d.format('YYYY-MM-DD HH:mm')}
+          </span>
+        );
+      },
     },
     {
       // 搜索专用：时间范围 → created_at__gte/lte
@@ -84,7 +165,7 @@ const ContentModelList = () => {
         { label: t('dateRange.lastMonth'), value: [dayjs().subtract(1, 'month').startOf('month'), dayjs().subtract(1, 'month').endOf('month')] },
       ] },
       search: {
-        transform: (value: any[]) => ({
+        transform: (value: Parameters<typeof dayjs>[0][]) => ({
           created_at__gte: value?.[0]
             ? dayjs(value[0]).format('YYYY-MM-DD HH:mm:ss')
             : undefined,
@@ -131,8 +212,8 @@ const ContentModelList = () => {
 
   return (
     <>
-      <div ref={containerRef} className="page-container-content" style={{ padding: '0 8px', height: '100%' }}>
-        <ListTable<any>
+      <div className="page-container-content flex flex-col" style={{ padding: '0 8px', height: '100%' }}>
+        <ListTable<contentservicev1_ContentModel>
           actionRef={actionRef}
           columns={columns}
           headerTitle={t('modelList')}
@@ -163,7 +244,7 @@ const ContentModelList = () => {
           search={{
             labelWidth: 'auto',
             defaultCollapsed: true,
-            span: 12,
+            span: 6,
           }}
           pagination={{
             defaultPageSize: TABLE.DEFAULT_PAGE_SIZE,
@@ -199,7 +280,6 @@ const ContentModelList = () => {
           size="small"
           bordered
           cardBordered={false}
-          scroll={{ y: tableScrollY }}
         />
       </div>
 

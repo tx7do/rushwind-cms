@@ -22,8 +22,10 @@ fn permission_audit_proto(
         id: Some(r.id),
         tenant_id: r.tenant_id,
         operator_id: r.operator_id,
+        operator_name: r.operator_name,
         target_type: r.target_type,
         target_id: r.target_id,
+        target_name: r.target_name,
         action: permission_action_num(r.action.as_deref()),
         old_value: r.old_value.and_then(|v| serde_json::to_string(&v).ok()),
         new_value: r.new_value.and_then(|v| serde_json::to_string(&v).ok()),
@@ -71,6 +73,8 @@ pub async fn insert_permission_audit(
         operator_id: Set(d.operator_id),
         target_type: Set(d.target_type),
         target_id: Set(d.target_id),
+        operator_name: Set(d.operator_name),
+        target_name: Set(d.target_name),
         action: Set(d.action.and_then(permission_action_name)),
         old_value: Set(audit_json_text(d.old_value)),
         new_value: Set(audit_json_text(d.new_value)),
@@ -148,8 +152,10 @@ mod coverage_tests {
             created_at: None,
             tenant_id: Some(0),
             operator_id: Some(7),
+            operator_name: Some("admin".into()),
             target_type: Some("role".into()),
             target_id: Some("3".into()),
+            target_name: Some("editor".into()),
             action: Some("GRANT".into()),
             old_value: Some(serde_json::json!({"status": "OFF"})),
             new_value: None,
@@ -185,6 +191,8 @@ mod coverage_tests {
         assert_eq!(got.id, Some(1));
         assert_eq!(got.action, Some(1));
         assert_eq!(got.operator_id, Some(7));
+        assert_eq!(got.operator_name.as_deref(), Some("admin"));
+        assert_eq!(got.target_name.as_deref(), Some("editor"));
         // The JSON columns ride back as their text form.
         let old_text = got.old_value.clone().unwrap_or_default();
         assert_eq!(got.old_value.as_deref(), Some(old_text.as_str()));

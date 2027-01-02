@@ -7,10 +7,9 @@ import {
   ProFormRadio,
   ProFormDigit,
   ProFormTreeSelect,
-  ProFormCheckbox,
   ProFormDependency,
 } from '@ant-design/pro-components';
-import { Divider, App, Form } from 'antd';
+import { App, Checkbox, Form } from 'antd';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import type { permissionservicev1_Menu as Menu } from '@/api/generated/admin/service/v1';
@@ -36,6 +35,12 @@ interface MenuDrawerProps {
   onSuccess: () => void;
 }
 
+interface SwitchOption {
+  name: string;
+  label: string;
+  visible: (type: string) => boolean;
+}
+
 /**
  * 菜单编辑/创建抽屉组件
  */
@@ -49,6 +54,31 @@ const MenuDrawer: React.FC<MenuDrawerProps> = ({ open, mode, data, onClose, onSu
   const { message } = App.useApp();
 
   const [confirmLoading, setConfirmLoading] = useState(false);
+
+  const switchOptions: SwitchOption[] = [
+    { name: 'meta.keepAlive', label: t('keepAlive'), visible: (type) => isMenu(type) },
+    {
+      name: 'meta.affixTab',
+      label: t('affixTab'),
+      visible: (type) => isMenu(type) || isEmbedded(type),
+    },
+    { name: 'meta.hideInMenu', label: t('hideInMenu'), visible: (type) => !isButton(type) },
+    {
+      name: 'meta.hideChildrenInMenu',
+      label: t('hideChildrenInMenu'),
+      visible: (type) => isCatalog(type) || isMenu(type),
+    },
+    {
+      name: 'meta.hideInBreadcrumb',
+      label: t('hideInBreadcrumb'),
+      visible: (type) => !isButton(type) && type !== 'LINK',
+    },
+    {
+      name: 'meta.hideInTab',
+      label: t('hideInTab'),
+      visible: (type) => !isButton(type) && type !== 'LINK',
+    },
+  ];
 
   // 创建菜单
   const createMutation = useCreateMenu({
@@ -80,8 +110,8 @@ const MenuDrawer: React.FC<MenuDrawerProps> = ({ open, mode, data, onClose, onSu
   useEffect(() => {
     if (open && mode === 'edit' && data) {
       // 将 meta 内部字段展开到表单顶级
-      const meta = (data as any).meta || {};
-      const formValues: Record<string, any> = {
+      const meta = ((data as unknown as { meta?: Record<string, unknown> }).meta) || {};
+      const formValues: Record<string, unknown> = {
         type: data.type || 'MENU',
         status: data.status || 'ON',
         path: data.path || '',
@@ -104,8 +134,11 @@ const MenuDrawer: React.FC<MenuDrawerProps> = ({ open, mode, data, onClose, onSu
     }
   }, [open, mode, data]);
 
+  type MenuTreeItem = { id?: string | number; parentId?: string | number; path?: string; meta?: { title?: string } };
+  type MenuTreeNode = { title: string; value?: string | number; key?: string | number; children: MenuTreeNode[] };
+
   // 构建菜单树（用于父级菜单选择）
-  const buildMenuTree = (items: any[], parentId: number | string | undefined): any[] => {
+  const buildMenuTree = (items: MenuTreeItem[], parentId: number | string | undefined): MenuTreeNode[] => {
     return items
       .filter((item) => item.parentId === parentId)
       .map((item) => ({
@@ -126,18 +159,19 @@ const MenuDrawer: React.FC<MenuDrawerProps> = ({ open, mode, data, onClose, onSu
       const response = await fetchListMenus(query);
       const items = response.items || [];
       return buildMenuTree(items, undefined);
-    } catch {
+    } catch (error) {
+      console.error('fetch menu tree failed:', error);
       return [];
     }
   };
 
   // 提交表单
-  const handleSubmit = async (values: any) => {
+  const handleSubmit = async (values: Record<string, unknown>) => {
     setConfirmLoading(true);
 
     try {
       // 将 meta 字段重新聚合
-      const payload: Record<string, any> = {
+      const payload: Record<string, unknown> = {
         type: values.type,
         status: values.status,
         path: values.path,
@@ -160,7 +194,7 @@ const MenuDrawer: React.FC<MenuDrawerProps> = ({ open, mode, data, onClose, onSu
       };
 
       if (mode === 'create') {
-        await createMutation.mutateAsync({ data: payload as any });
+        await createMutation.mutateAsync({ data: payload as Parameters<typeof createMutation.mutateAsync>[0]['data'] });
       } else if (data?.id) {
         // updateMask 必须给出 meta.xxx 点路径：后端 menu_repo 只从带 "meta." 前缀的
         // 掩码路径里提取 meta 子字段（metaPaths），裸 "meta" 会把 meta 整体静默不更新
@@ -186,6 +220,9 @@ const MenuDrawer: React.FC<MenuDrawerProps> = ({ open, mode, data, onClose, onSu
           ],
         });
       }
+    } catch (error) {
+      console.error('Submit menu failed:', error);
+      return false;
     } finally {
       setConfirmLoading(false);
     }
@@ -200,7 +237,7 @@ const MenuDrawer: React.FC<MenuDrawerProps> = ({ open, mode, data, onClose, onSu
       drawerProps={{
         destroyOnHidden: true,
         onClose: guardClose,
-        size: 800,
+        size: 740,
       }}
       initialValues={{
         type: 'MENU',
@@ -220,217 +257,188 @@ const MenuDrawer: React.FC<MenuDrawerProps> = ({ open, mode, data, onClose, onSu
           onClick: guardClose,
         },
       }}
-      layout="horizontal"
-      labelCol={{ flex: '0 0 120px' }}
-      wrapperCol={{ flex: 'auto' }}
+      layout="vertical"
     >
-      {/* 菜单类型 */}
-      <ProFormRadio.Group
-        name="type"
-        label={t('type')}
-        options={getMenuTypeOptions(t)}
-        fieldProps={{
-          optionType: 'button',
-          buttonStyle: 'solid',
-        }}
-      />
+      {/* 基础信息卡片 */}
+      <div className="mb-4 rounded-lg border border-slate-200 bg-slate-50/50 p-4 pb-1 dark:border-[#263349] dark:bg-[#161f30]/50">
+        {/* 菜单类型通栏 */}
+        <ProFormRadio.Group
+          name="type"
+          label={t('type')}
+          options={getMenuTypeOptions(t)}
+          fieldProps={{
+            optionType: 'button',
+            buttonStyle: 'solid',
+          }}
+        />
 
-      {/* 菜单标题（i18n key） */}
-      <ProFormText
-        name="meta.title"
-        label={t('menuTitle')}
-        placeholder={t('menuTitlePlaceholder')}
-        rules={[{ required: true, message: t('requiredTitle') }]}
-        fieldProps={{
-          allowClear: true,
-        }}
-      />
+        {/* 2 列紧凑字段网格 */}
+        <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+          {/* 菜单标题（i18n key） */}
+          <ProFormText
+            name="meta.title"
+            label={t('menuTitle')}
+            placeholder={t('menuTitlePlaceholder')}
+            rules={[{ required: true, message: t('requiredTitle') }]}
+            fieldProps={{ allowClear: true }}
+          />
 
-      {/* 上级菜单 */}
-      <ProFormTreeSelect
-        name="parentId"
-        label={t('parentId')}
-        placeholder={t('parentIdPlaceholder')}
-        request={fetchMenuTree}
-        fieldProps={{
-          showSearch: true,
-          treeDefaultExpandAll: true,
-          allowClear: true,
-          treeNodeFilterProp: 'title',
-          placeholder: t('parentIdPlaceholder'),
-        }}
-      />
+          {/* 上级菜单 */}
+          <ProFormTreeSelect
+            name="parentId"
+            label={t('parentId')}
+            placeholder={t('parentIdPlaceholder')}
+            request={fetchMenuTree}
+            fieldProps={{
+              showSearch: true,
+              treeDefaultExpandAll: true,
+              allowClear: true,
+              treeNodeFilterProp: 'title',
+              placeholder: t('parentIdPlaceholder'),
+            }}
+          />
 
-      {/* 排序 */}
-      <ProFormDigit
-        name="meta.order"
-        label={t('order')}
-        placeholder={t('orderPlaceholder')}
-        fieldProps={{
-          precision: 0,
-          min: 0,
-        }}
-      />
+          {/* 排序 */}
+          <ProFormDigit
+            name="meta.order"
+            label={t('order')}
+            placeholder={t('orderPlaceholder')}
+            fieldProps={{
+              precision: 0,
+              min: 0,
+              className: 'w-full',
+            }}
+          />
 
-      {/* 图标 - 仅非按钮类型；IconPicker 给 Form.Item 挂进 DrawerForm 同一表单 */}
-      <ProFormDependency name={['type']}>
-        {({ type }) => {
-          if (isButton(type)) return null;
+          {/* 图标 - 仅非按钮类型；IconPicker 给 Form.Item 挂进 DrawerForm 同一表单 */}
+          <ProFormDependency name={['type']}>
+            {({ type }) => {
+              if (isButton(type)) return null;
+              return (
+                <Form.Item name="meta.icon" label={t('icon')}>
+                  <IconPicker
+                    placeholder={t('iconPlaceholder')}
+                    searchPlaceholder={t('iconSearchPlaceholder')}
+                  />
+                </Form.Item>
+              );
+            }}
+          </ProFormDependency>
+
+          {/* 路由路径 - 仅非按钮类型 */}
+          <ProFormDependency name={['type']}>
+            {({ type }) => {
+              if (isButton(type)) return null;
+              return (
+                <ProFormText
+                  name="path"
+                  label={t('path')}
+                  placeholder={t('pathPlaceholder')}
+                  rules={[{ required: true, message: t('requiredPath') }]}
+                  fieldProps={{ allowClear: true }}
+                />
+              );
+            }}
+          </ProFormDependency>
+
+          {/* 组件路径 - 仅菜单类型 */}
+          <ProFormDependency name={['type']}>
+            {({ type }) => {
+              if (!isMenu(type)) return null;
+              return (
+                <ProFormText
+                  name="component"
+                  label={t('component')}
+                  placeholder={t('componentPlaceholder')}
+                  rules={[{ required: true, message: t('requiredComponent') }]}
+                  fieldProps={{ allowClear: true }}
+                />
+              );
+            }}
+          </ProFormDependency>
+
+          {/* 权限标识 - 非目录类型 */}
+          <ProFormDependency name={['type']}>
+            {({ type }) => {
+              if (isCatalog(type)) return null;
+              return (
+                <ProFormSelect
+                  name="meta.authority"
+                  label={t('authority')}
+                  placeholder={t('authorityPlaceholder')}
+                  mode="tags"
+                  fieldProps={{ tokenSeparators: [','] }}
+                />
+              );
+            }}
+          </ProFormDependency>
+
+          {/* 状态 */}
+          <ProFormRadio.Group
+            name="status"
+            label={t('status')}
+            options={getStatusOptions(t)}
+            rules={[{ required: true }]}
+            fieldProps={{
+              optionType: 'button',
+              buttonStyle: 'solid',
+            }}
+          />
+        </div>
+      </div>
+
+      {/* 高级设置：3 列卡片式开关网格 */}
+      <ProFormDependency
+        name={[
+          'type',
+          'meta.keepAlive',
+          'meta.affixTab',
+          'meta.hideInMenu',
+          'meta.hideChildrenInMenu',
+          'meta.hideInBreadcrumb',
+          'meta.hideInTab',
+        ]}
+      >
+        {(values) => {
+          const type = values.type;
+          const visibleOptions = switchOptions.filter((opt) => opt.visible(type));
+          if (visibleOptions.length === 0) return null;
+          const checkedCount = visibleOptions.filter((opt) => Boolean(values[opt.name])).length;
+
           return (
-            <Form.Item name="meta.icon" label={t('icon')}>
-              <IconPicker
-                placeholder={t('iconPlaceholder')}
-                searchPlaceholder={t('iconSearchPlaceholder')}
-              />
-            </Form.Item>
-          );
-        }}
-      </ProFormDependency>
+            <div className="rounded-lg border border-slate-200 bg-slate-50/50 p-4 dark:border-[#263349] dark:bg-[#161f30]/50">
+              <div className="mb-3 flex items-center justify-between">
+                <span className="text-sm font-medium text-slate-800 dark:text-slate-100">
+                  {t('advancedSettings')}
+                </span>
+                <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[11px] leading-4 text-slate-600 dark:bg-slate-700/70 dark:text-slate-300">
+                  {checkedCount}/{visibleOptions.length}
+                </span>
+              </div>
 
-      {/* 路由路径 - 仅非按钮类型 */}
-      <ProFormDependency name={['type']}>
-        {({ type }) => {
-          if (isButton(type)) return null;
-          return (
-            <ProFormText
-              name="path"
-              label={t('path')}
-              placeholder={t('pathPlaceholder')}
-              rules={[{ required: true, message: t('requiredPath') }]}
-              fieldProps={{
-                allowClear: true,
-              }}
-            />
-          );
-        }}
-      </ProFormDependency>
-
-      {/* 组件路径 - 仅菜单类型 */}
-      <ProFormDependency name={['type']}>
-        {({ type }) => {
-          if (!isMenu(type)) return null;
-          return (
-            <ProFormText
-              name="component"
-              label={t('component')}
-              placeholder={t('componentPlaceholder')}
-              rules={[{ required: true, message: t('requiredComponent') }]}
-              fieldProps={{
-                allowClear: true,
-              }}
-            />
-          );
-        }}
-      </ProFormDependency>
-
-      {/* 权限标识 - 非目录类型 */}
-      <ProFormDependency name={['type']}>
-        {({ type }) => {
-          if (isCatalog(type)) return null;
-          return (
-            <ProFormSelect
-              name="meta.authority"
-              label={t('authority')}
-              placeholder={t('authorityPlaceholder')}
-              mode="tags"
-              fieldProps={{
-                tokenSeparators: [','],
-              }}
-            />
-          );
-        }}
-      </ProFormDependency>
-
-      {/* 状态 */}
-      <ProFormRadio.Group
-        name="status"
-        label={t('status')}
-        options={getStatusOptions(t)}
-        rules={[{ required: true }]}
-        fieldProps={{
-          optionType: 'button',
-          buttonStyle: 'solid',
-        }}
-      />
-
-      {/* 高级设置分割线 */}
-      <ProFormDependency name={['type']}>
-        {({ type }) => {
-          if (isButton(type) || type === 'LINK') return null;
-          return (
-            <Divider titlePlacement="left">{t('advancedSettings')}</Divider>
-          );
-        }}
-      </ProFormDependency>
-
-      {/* KeepAlive - 仅菜单类型 */}
-      <ProFormDependency name={['type']}>
-        {({ type }) => {
-          if (!isMenu(type)) return null;
-          return (
-            <ProFormCheckbox name="meta.keepAlive">
-              {t('keepAlive')}
-            </ProFormCheckbox>
-          );
-        }}
-      </ProFormDependency>
-
-      {/* 固定标签页 - 菜单和内嵌类型 */}
-      <ProFormDependency name={['type']}>
-        {({ type }) => {
-          if (!isMenu(type) && !isEmbedded(type)) return null;
-          return (
-            <ProFormCheckbox name="meta.affixTab">
-              {t('affixTab')}
-            </ProFormCheckbox>
-          );
-        }}
-      </ProFormDependency>
-
-      {/* 隐藏菜单 - 非按钮类型 */}
-      <ProFormDependency name={['type']}>
-        {({ type }) => {
-          if (isButton(type)) return null;
-          return (
-            <ProFormCheckbox name="meta.hideInMenu">
-              {t('hideInMenu')}
-            </ProFormCheckbox>
-          );
-        }}
-      </ProFormDependency>
-
-      {/* 隐藏子菜单 - 目录和菜单类型 */}
-      <ProFormDependency name={['type']}>
-        {({ type }) => {
-          if (!isCatalog(type) && !isMenu(type)) return null;
-          return (
-            <ProFormCheckbox name="meta.hideChildrenInMenu">
-              {t('hideChildrenInMenu')}
-            </ProFormCheckbox>
-          );
-        }}
-      </ProFormDependency>
-
-      {/* 隐藏面包屑 - 非按钮/链接类型 */}
-      <ProFormDependency name={['type']}>
-        {({ type }) => {
-          if (isButton(type) || type === 'LINK') return null;
-          return (
-            <ProFormCheckbox name="meta.hideInBreadcrumb">
-              {t('hideInBreadcrumb')}
-            </ProFormCheckbox>
-          );
-        }}
-      </ProFormDependency>
-
-      {/* 隐藏标签页 - 非按钮/链接类型 */}
-      <ProFormDependency name={['type']}>
-        {({ type }) => {
-          if (isButton(type) || type === 'LINK') return null;
-          return (
-            <ProFormCheckbox name="meta.hideInTab">
-              {t('hideInTab')}
-            </ProFormCheckbox>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 md:grid-cols-3">
+                {visibleOptions.map((opt) => {
+                  const isChecked = Boolean(values[opt.name]);
+                  return (
+                    <label
+                      key={opt.name}
+                      className={`flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2.5 transition-colors select-none ${
+                        isChecked
+                          ? 'border-blue-500/60 bg-blue-50/80 dark:border-blue-500/60 dark:bg-blue-500/15'
+                          : 'border-slate-200 bg-white hover:border-slate-300 dark:border-[#2a3950] dark:bg-[#1a2436] dark:hover:border-[#3b4f6e]'
+                      }`}
+                    >
+                      <Form.Item name={opt.name} valuePropName="checked" noStyle>
+                        <Checkbox />
+                      </Form.Item>
+                      <span className="text-[13px] leading-none text-slate-700 dark:text-slate-200">
+                        {opt.label}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
           );
         }}
       </ProFormDependency>

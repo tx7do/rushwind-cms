@@ -11,6 +11,7 @@ pub struct Model {
     pub tenant_id: Option<i64>,
     pub user_id: Option<i64>,
     pub username: Option<String>,
+    pub source: Option<String>,
     pub ip_address: Option<String>,
     pub geo_location: Option<Json>,
     pub device_info: Option<Json>,

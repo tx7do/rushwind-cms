@@ -28,8 +28,16 @@ interface I18nRow {
 interface DictEntryDrawerProps {
   open: boolean;
   mode: 'create' | 'edit';
-  data?: any;
-  typeId: number;
+  data?: {
+    id?: string;
+    typeId?: string | number;
+    entryValue?: string;
+    numericValue?: number;
+    sortOrder?: number;
+    isEnabled?: boolean;
+    i18n?: Record<string, { description?: string; entryLabel?: string }>;
+  } | null;
+  typeId: number | string;
   onClose: () => void;
   onSuccess: () => void;
 }
@@ -76,13 +84,16 @@ const DictEntryDrawer: React.FC<DictEntryDrawerProps> = ({
       // is_enabled 是布尔列：传布尔值走 EQ；字符串会被序列化成 __contains，后端对布尔列报 500
       fetchListDictTypes(new PaginationQuery({ formValues: { is_enabled: true } }))
         .then((res) => {
-          const options = (res.items || []).map((item: any) => ({
-            label: item.typeName,
-            value: item.id,
+          const options = (res.items || []).map((item: { typeName?: string; id?: string | number }) => ({
+            label: item.typeName ?? '',
+            value: Number(item.id),
           }));
           setTypeOptions(options);
         })
-        .catch(() => setTypeOptions([]));
+        .catch((error: unknown) => {
+          console.error('fetch dict types failed:', error);
+          setTypeOptions([]);
+        });
     }
   }, [open]);
 
@@ -120,25 +131,40 @@ const DictEntryDrawer: React.FC<DictEntryDrawerProps> = ({
 
   // 加载 i18n 数据（打开时加载语言列表）
   useEffect(() => {
-    if (open) {
+    if (!open) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
       setI18nLoading(true);
       fetchListLanguages(new PaginationQuery({ orderBy: ['sortOrder'] }))
         .then((res) => {
+          if (cancelled) return;
           const i18nMap = (data?.i18n ?? {}) as Record<string, { description?: string; entryLabel?: string }>;
           const rows: I18nRow[] = (res.items || [])
-            .filter((lang: any) => lang.languageCode)
-            .map((lang: any) => ({
-              key: lang.languageCode,
-              languageCode: lang.languageCode,
-              languageName: lang.nativeName || '',
-              entryLabel: i18nMap[lang.languageCode]?.entryLabel ?? '',
-              description: i18nMap[lang.languageCode]?.description ?? '',
-            }));
+            .filter((lang: { languageCode?: string }) => Boolean(lang.languageCode))
+            .map((lang: { languageCode?: string; nativeName?: string }) => {
+              const code = lang.languageCode ?? '';
+              return {
+                key: code,
+                languageCode: code,
+                languageName: lang.nativeName || '',
+                entryLabel: i18nMap[code]?.entryLabel ?? '',
+                description: i18nMap[code]?.description ?? '',
+              };
+            });
           setI18nData(rows);
         })
-        .catch(() => setI18nData([]))
-        .finally(() => setI18nLoading(false));
-    }
+        .catch((error: unknown) => {
+          console.error('fetch languages for dict entry failed:', error);
+          if (!cancelled) setI18nData([]);
+        })
+        .finally(() => {
+          if (!cancelled) setI18nLoading(false);
+        });
+    }, 0);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [open, data?.i18n]);
 
   // 创建 mutation
@@ -168,13 +194,13 @@ const DictEntryDrawer: React.FC<DictEntryDrawerProps> = ({
   });
 
   // 提交表单
-  const handleSubmit = async (values: Record<string, any>) => {
+  const handleSubmit = async (values: Record<string, unknown>) => {
     try {
       setConfirmLoading(true);
 
       // 构建 i18n map：只提交用户实际填写过的语言行。
       // 后端 entry_label 有 NotEmpty 校验，空标签行会导致 500（对齐 vue-element/vben 行为）。
-      const i18nMap: Record<string, any> = {};
+      const i18nMap: Record<string, { languageCode: string; entryLabel: string; description: string }> = {};
       i18nData.forEach((row) => {
         const label = (row.entryLabel || '').trim();
         const desc = (row.description || '').trim();
@@ -198,7 +224,8 @@ const DictEntryDrawer: React.FC<DictEntryDrawerProps> = ({
         await createMutation.mutateAsync({ data: payload });
       }
       return true;
-    } catch {
+    } catch (error) {
+      console.error('Failed to submit dict entry form:', error);
       return false;
     } finally {
       setConfirmLoading(false);
@@ -237,7 +264,7 @@ const DictEntryDrawer: React.FC<DictEntryDrawerProps> = ({
     setEditingKey('');
   };
 
-  const save = (_key: string) => {
+  const save = () => {
     // 保存：保留改动，清除快照
     setI18nBackup(null);
     setEditingKey('');
@@ -249,61 +276,79 @@ const DictEntryDrawer: React.FC<DictEntryDrawerProps> = ({
     );
   };
 
+  const filledI18nCount = i18nData.filter(
+    (row) => (row.entryLabel || '').trim() !== '' || (row.description || '').trim() !== '',
+  ).length;
+
   // i18n 表格列定义
   const i18nColumns = [
     {
       title: t('languageCode'),
       dataIndex: 'languageCode',
-      width: 100,
+      width: 110,
+      render: (val: string) => (
+        <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-700 dark:bg-[#1a2436] dark:text-slate-300">
+          {val}
+        </span>
+      ),
     },
     {
       title: t('languageName'),
       dataIndex: 'languageName',
-      width: 100,
+      width: 110,
     },
     {
       title: t('entryLabel'),
       dataIndex: 'entryLabel',
-      render: (_: any, record: I18nRow) => {
+      width: 150,
+      render: (_: unknown, record: I18nRow) => {
         if (isEditing(record)) {
           return (
             <Input
               value={record.entryLabel}
               onChange={(e) => updateI18nRow(record.key, 'entryLabel', e.target.value)}
-              onPressEnter={() => save(record.key)}
+              onPressEnter={save}
               size="small"
             />
           );
         }
-        return record.entryLabel || '-';
+        return record.entryLabel ? (
+          <span className="text-slate-800 dark:text-slate-100">{record.entryLabel}</span>
+        ) : (
+          <span className="text-xs italic text-slate-400">{t('notFilled')}</span>
+        );
       },
     },
     {
       title: t('description'),
       dataIndex: 'description',
-      render: (_: any, record: I18nRow) => {
+      render: (_: unknown, record: I18nRow) => {
         if (isEditing(record)) {
           return (
             <Input
               value={record.description}
               onChange={(e) => updateI18nRow(record.key, 'description', e.target.value)}
-              onPressEnter={() => save(record.key)}
+              onPressEnter={save}
               size="small"
             />
           );
         }
-        return record.description || '-';
+        return record.description ? (
+          <span className="text-slate-600 dark:text-slate-300">{record.description}</span>
+        ) : (
+          <span className="text-xs italic text-slate-400">{t('notFilled')}</span>
+        );
       },
     },
     {
       title: t('action'),
       dataIndex: 'action',
-      width: 120,
-      render: (_: any, record: I18nRow) => {
+      width: 110,
+      render: (_: unknown, record: I18nRow) => {
         if (isEditing(record)) {
           return (
             <Space size={4}>
-              <Button type="link" size="small" onClick={() => save(record.key)}>
+              <Button type="link" size="small" onClick={save}>
                 {t('common:button.ok')}
               </Button>
               <Button type="link" size="small" onClick={cancel}>
@@ -343,72 +388,82 @@ const DictEntryDrawer: React.FC<DictEntryDrawerProps> = ({
         },
         resetButtonProps: { onClick: guardClose },
       }}
-      drawerProps={{ destroyOnHidden: true, onClose: guardClose, size: 800 }}
-      layout="horizontal"
-      labelCol={{ flex: '0 0 120px' }}
-      wrapperCol={{ flex: 'auto' }}
+      drawerProps={{ destroyOnHidden: true, onClose: guardClose, size: 740 }}
+      layout="vertical"
     >
-      {/* 所属类型 - Select */}
-      <Form.Item
-        name="typeId"
-        label={t('typeId')}
-        rules={[{ required: true, message: t('requiredTypeId') }]}
-      >
-        <Select
-          options={typeOptions}
-          placeholder={t('typeIdPlaceholder')}
-          allowClear={false}
-          showSearch
-        />
-      </Form.Item>
+      {/* 基础信息卡片 */}
+      <div className="mb-4 rounded-lg border border-slate-200 bg-slate-50/50 p-4 pb-1 dark:border-[#263349] dark:bg-[#161f30]/50">
+        <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+          <Form.Item
+            name="typeId"
+            label={t('typeId')}
+            rules={[{ required: true, message: t('requiredTypeId') }]}
+          >
+            <Select
+              options={typeOptions}
+              placeholder={t('typeIdPlaceholder')}
+              allowClear={false}
+              showSearch
+              optionFilterProp="label"
+            />
+          </Form.Item>
 
-      <ProFormText
-        name="entryValue"
-        label={t('entryValue')}
-        placeholder={t('entryValuePlaceholder')}
-        rules={[{ required: true, message: t('requiredEntryValue') }]}
-        fieldProps={{ allowClear: true }}
-      />
+          <ProFormText
+            name="entryValue"
+            label={t('entryValue')}
+            placeholder={t('entryValuePlaceholder')}
+            rules={[{ required: true, message: t('requiredEntryValue') }]}
+            fieldProps={{ allowClear: true }}
+          />
+        </div>
 
-      <ProFormDigit
-        name="numericValue"
-        label={t('numericValue')}
-        placeholder={t('numericValuePlaceholder')}
-        fieldProps={{ precision: 0 }}
-      />
+        <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-3">
+          <ProFormDigit
+            name="numericValue"
+            label={t('numericValue')}
+            placeholder={t('numericValuePlaceholder')}
+            fieldProps={{ precision: 0, className: 'w-full' }}
+          />
 
-      <ProFormDigit
-        name="sortOrder"
-        label={t('sortOrder')}
-        placeholder={t('sortOrderPlaceholder')}
-        fieldProps={{ precision: 0, min: 0 }}
-      />
+          <ProFormDigit
+            name="sortOrder"
+            label={t('sortOrder')}
+            placeholder={t('sortOrderPlaceholder')}
+            fieldProps={{ precision: 0, min: 0, className: 'w-full' }}
+          />
 
-      <ProFormRadio.Group
-        name="isEnabled"
-        label={t('status')}
-        rules={[{ required: true, message: t('requiredStatus') }]}
-        options={enableBoolRadioOptions(t)}
-        fieldProps={{ optionType: 'button', buttonStyle: 'solid' }}
-      />
+          <ProFormRadio.Group
+            name="isEnabled"
+            label={t('status')}
+            rules={[{ required: true, message: t('requiredStatus') }]}
+            options={enableBoolRadioOptions(t)}
+            fieldProps={{ optionType: 'button', buttonStyle: 'solid' }}
+          />
+        </div>
+      </div>
 
-      {/* 国际化子表格 */}
-      <div style={{ marginBottom: 24 }}>
-        <label style={{ display: 'block', marginBottom: 8, color: 'var(--ant-color-text)' }}>
-          {t('i18nTitle')}
-        </label>
+      {/* 国际化子表格卡片 */}
+      <div className="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-[#263349] dark:bg-[#111827]">
+        <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50/80 px-4 py-2.5 dark:border-[#263349] dark:bg-[#161f30]">
+          <span className="text-sm font-medium text-slate-800 dark:text-slate-100">
+            {t('i18nTitle')}
+          </span>
+          <span
+            className={`rounded-full px-2 py-0.5 text-[11px] leading-4 ${
+              filledI18nCount > 0
+                ? 'bg-blue-500/15 text-blue-600 dark:text-blue-400'
+                : 'bg-slate-200/80 text-slate-500 dark:bg-slate-700/70 dark:text-slate-300'
+            }`}
+          >
+            {t('i18nFilledCount', { filled: filledI18nCount, total: i18nData.length })}
+          </span>
+        </div>
         <Spin spinning={i18nLoading}>
           <Table
             dataSource={i18nData}
             columns={i18nColumns}
             size="small"
             pagination={false}
-            bordered
-            scroll={{ y: 300 }}
-            style={{
-              border: '1px solid var(--ant-color-border)',
-              borderRadius: 6,
-            }}
           />
         </Spin>
       </div>

@@ -3,6 +3,7 @@ import { XIcon } from '@/plugins/xicon'
 import { usePreferences } from '@/core/preferences/use-preferences'
 import { useAccessStore } from '@/stores/modules/core/access.state'
 import { useAuthStore } from '@/stores/modules/app/auth.state'
+import type { SupportedLanguagesType } from '@/core/preferences/types'
 
 const { t } = useI18n()
 const { themePreferences: themePref, setTheme: setThemeMode } = usePreferences()
@@ -11,7 +12,10 @@ const currentMode = computed(() => themePref.value.mode)
 const localePath = useLocalePath()
 const switchLocalePath = useSwitchLocalePath()
 
-const changeLocale = (code: 'zh-CN' | 'en-US') => {
+// 语言选项（来自 nuxt.config 的 i18n.locales，单一事实源）
+const localeOptions = useLocaleOptions()
+
+const changeLocale = (code: SupportedLanguagesType) => {
   navigateTo(switchLocalePath(code))
 }
 const accessStore = useAccessStore()
@@ -39,7 +43,7 @@ const handleClickLogout = async () => {
       <button
         type="button"
         class="flex shrink-0 items-center gap-2 rounded-lg p-1 transition-colors hover:bg-primary/10"
-        aria-label="Go to homepage"
+        :aria-label="t('navbar.aria.go_to_homepage')"
         @click="handleClickLogo"
       >
         <img src="/logo.png" alt="Logo" width="36" height="36" class="h-9 w-9 shrink-0 max-md:h-8 max-md:w-8" />
@@ -53,15 +57,17 @@ const handleClickLogout = async () => {
         <LayoutTopNavbar />
       </div>
 
-      <!-- 桌面端搜索框 -->
-      <LayoutSearchBar />
+      <!-- 桌面端搜索框（<lg 平板宽度收起，避免挤压顶部导航） -->
+      <div class="shrink-0 max-lg:hidden">
+        <LayoutSearchBar />
+      </div>
 
       <!-- 桌面端功能按钮区 -->
       <div class="flex shrink-0 items-center gap-1 max-md:hidden">
         <!-- 用户菜单 -->
         <UiDropdownMenu :modal="false">
           <UiDropdownMenuTrigger as-child>
-            <UiButton variant="ghost" size="icon" aria-label="User menu">
+            <UiButton variant="ghost" size="icon" :aria-label="t('navbar.aria.user_menu')">
               <XIcon icon="lucide:user" width="16" height="16" />
             </UiButton>
           </UiDropdownMenuTrigger>
@@ -97,16 +103,17 @@ const handleClickLogout = async () => {
         <!-- 语言菜单 -->
         <UiDropdownMenu :modal="false">
           <UiDropdownMenuTrigger as-child>
-            <UiButton variant="ghost" size="icon" aria-label="Language">
+            <UiButton variant="ghost" size="icon" :aria-label="t('navbar.aria.language')">
               <XIcon icon="lucide:globe" width="16" height="16" />
             </UiButton>
           </UiDropdownMenuTrigger>
           <UiDropdownMenuContent align="end">
-            <UiDropdownMenuItem @click="changeLocale('zh-CN')">
-              简体中文
-            </UiDropdownMenuItem>
-            <UiDropdownMenuItem @click="changeLocale('en-US')">
-              English
+            <UiDropdownMenuItem
+              v-for="item in localeOptions"
+              :key="item.key"
+              @click="changeLocale(item.key)"
+            >
+              {{ item.label }}
             </UiDropdownMenuItem>
           </UiDropdownMenuContent>
         </UiDropdownMenu>
@@ -114,7 +121,7 @@ const handleClickLogout = async () => {
         <!-- 主题菜单 -->
         <UiDropdownMenu :modal="false">
           <UiDropdownMenuTrigger as-child>
-            <UiButton variant="ghost" size="icon" aria-label="Toggle theme">
+            <UiButton variant="ghost" size="icon" :aria-label="t('navbar.aria.toggle_theme')">
               <XIcon                 :icon="currentMode === 'dark' ? 'lucide:moon' : currentMode === 'light' ? 'lucide:sun' : 'lucide:monitor'"
                 width="16" height="16"
                 class="theme-icon-animate"
@@ -142,7 +149,7 @@ const handleClickLogout = async () => {
       <div class="flex shrink-0 items-center gap-1 md:hidden">
         <UiDropdownMenu :modal="false">
           <UiDropdownMenuTrigger as-child>
-            <UiButton variant="ghost" size="icon" aria-label="Toggle theme">
+            <UiButton variant="ghost" size="icon" :aria-label="t('navbar.aria.toggle_theme')">
               <XIcon                 :icon="currentMode === 'dark' ? 'lucide:moon' : currentMode === 'light' ? 'lucide:sun' : 'lucide:monitor'"
                 width="16" height="16"
                 class="theme-icon-animate"

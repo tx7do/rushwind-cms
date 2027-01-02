@@ -12,7 +12,6 @@ import { TABLE } from '@/config/constants';
 import { fetchListDataAccessAuditLogs } from '@/api/hooks/data-access-audit-log';
 import { exportAuditLogs, type AuditExportFormat } from '@/utils/csv';
 import { exportAuditLogsServer } from '@/api/hooks/audit-export';
-import { useProTableScrollY } from '@/hooks/useProTableScrollY';
 import ContentContainer from '@/layouts/components/PageContainer/ContentContainer';
 import {
   getAccessTypeMap,
@@ -33,12 +32,9 @@ const DataAccessAuditLogPage = () => {
   const { t } = useTranslation('data-access-audit-log');
   const actionRef = useRef<ActionType>(null);
   // 最近一次列表查询参数：导出 CSV 时沿用当前搜索/排序条件
-  const latestParamsRef = useRef<Record<string, any>>({});
+  const latestParamsRef = useRef<Record<string, unknown>>({});
   const { message } = App.useApp();
   const [detailRecord, setDetailRecord] = useState<DataAccessAuditLog | null>(null);
-
-  const containerRef = useRef<HTMLDivElement>(null);
-  const tableScrollY = useProTableScrollY(containerRef);
 
   const accessTypeMap = getAccessTypeMap(t);
   const accessTypeOptions = getAccessTypeOptions(t);
@@ -189,6 +185,7 @@ const DataAccessAuditLogPage = () => {
       title: t('action'),
       valueType: 'option',
       width: 110,
+      fixed: 'right',
       render: (_, record) => (
         <TableActions
           record={record}
@@ -224,9 +221,9 @@ const DataAccessAuditLogPage = () => {
         }),
       );
       message.success(t('exportServerSuccess'));
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error('server-side audit export failed', error);
-      message.error(error?.message || t('exportServerFailed'));
+      message.error((error instanceof Error ? error.message : '') || t('exportServerFailed'));
     }
   };
 
@@ -244,15 +241,16 @@ const DataAccessAuditLogPage = () => {
         columns: exportColumns,
         params: latestParamsRef.current,
       }, format);
-    } catch (error: any) {
-      message.error(error?.message || 'Export failed');
+    } catch (error: unknown) {
+      console.error('audit export failed', error);
+      message.error((error instanceof Error ? error.message : '') || 'Export failed');
     }
   };
 
   return (
     <>
       <ContentContainer heightMode="fixed" padding="16px" bottomMargin={0}>
-        <div ref={containerRef} className="page-container-content">
+        <div className="page-container-content flex flex-col">
           <ListTable<DataAccessAuditLog>
             actionRef={actionRef}
             columns={columns}
@@ -325,7 +323,6 @@ const DataAccessAuditLogPage = () => {
             bordered
             cardBordered={false}
             scroll={{
-              y: tableScrollY,
               x: 1400,
             }}
           />

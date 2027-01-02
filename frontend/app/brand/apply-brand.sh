@@ -58,35 +58,30 @@ case "$FRONTEND" in
       -e "s/NEXT_PUBLIC_APP_TITLE='GoWind Content Hub'/NEXT_PUBLIC_APP_TITLE='RushWind Content Hub'/" \
       -e 's|api.cms.gowind.cloud|api.cms.rushwind.cloud|'
 
-    replace messages/zh-CN/app.json \
-      -e 's/风行内容中台/锐风内容中台/'
+    # messages 层：14 语言包（2026-12 批次：i18n 扩至 14 语 + 产品名归一
+    # GoWind Content Hub）。逐文件显式声明，g 全局仅限品牌串、栈名与域名本身。
+    for loc in ar-SA de-DE en-US es-ES fr-FR id-ID ja-JP ko-KR pt-BR ru-RU th-TH vi-VN zh-CN zh-TW; do
+      replace "messages/$loc/app.json" \
+        -e 's/GoWind Content Hub/RushWind Content Hub/g' \
+        -e 's/风行内容中台/锐风内容中台/g'
 
-    replace messages/en-US/app.json \
-      -e 's/GoWind Content Hub/RushWind Content Hub/'
+      replace "messages/$loc/authentication.json" \
+        -e 's/GoWind Content Hub/RushWind Content Hub/g' \
+        -e 's/风行内容中台/锐风内容中台/g'
 
-    replace messages/zh-CN/authentication.json \
-      -e 's/GoWind Content Hub/RushWind Content Hub/' \
-      -e 's/风行内容中台/锐风内容中台/'
+      replace "messages/$loc/page.json" \
+        -e 's/Go + React/Rust + React/g' \
+        -e 's/GoWind Content Hub/RushWind Content Hub/g' \
+        -e 's/风行内容中台/锐风内容中台/g' \
+        -e 's/gowind\.cloud/rushwind.cloud/g'
 
-    replace messages/en-US/authentication.json \
-      -e 's/GoWind Content Hub/RushWind Content Hub/'
-
-    replace messages/zh-CN/page.json \
-      -e 's/基于 Go + React 的高性能/基于 Rust + React 的高性能/' \
-      -e 's/GoWind Content Hub/RushWind Content Hub/g' \
-      -e 's/风行内容中台/锐风内容中台/g' \
-      -e 's/gowind.cloud/rushwind.cloud/g'
-
-    replace messages/en-US/page.json \
-      -e 's/Based on Go + React/Based on Rust + React/' \
-      -e 's/GoWind Content Hub/RushWind Content Hub/g' \
-      -e 's/gowind.cloud/rushwind.cloud/g'
-
-    replace messages/zh-CN/ui.json \
-      -e 's/© 2026 GoWind Team/© 2026 RushWind Team/'
-
-    replace messages/en-US/ui.json \
-      -e 's/© 2026 GoWind Team/© 2026 RushWind Team/'
+      replace "messages/$loc/ui.json" \
+        -e 's/© 2026 GoWind Team/© 2026 RushWind Team/g' \
+        -e 's/© 2026 GoWind-Team/© 2026 RushWind-Team/g' \
+        -e 's/© 2026 Tim GoWind/© 2026 Tim RushWind/g' \
+        -e 's/© 2026 Equipe GoWind/© 2026 Equipe RushWind/g' \
+        -e 's/© 2026 Команда GoWind/© 2026 Команда RushWind/g'
+    done
     ;;
 
   vue)
@@ -107,16 +102,21 @@ case "$FRONTEND" in
     replace nuxt.config.ts \
       -e "s/'GoWind Content Hub'/'RushWind Content Hub'/"
 
-    # messages 层（三语言包 zh-CN / en-US / ar，2026-11 批次扩张）：
-    # 品牌名、关于/特性/CTA 文案、联系邮箱。逐文件显式声明，g 全局仅限
-    # 品牌串本身。
-    for loc in zh-CN en-US ar; do
+    # messages 层（15 语言包：遗留 ar + 14 语，2026-12 批次 i18n 扩张）：
+    # 品牌名、关于/特性/CTA 文案、联系邮箱、技术栈名。逐文件显式声明，
+    # g 全局仅限品牌串、栈名与域名本身。
+    for loc in ar ar-SA de-DE en-US es-ES fr-FR id-ID ja-JP ko-KR pt-BR ru-RU th-TH vi-VN zh-CN zh-TW; do
       replace "locales/$loc/authentication.json" \
         -e 's/GoWind Content Hub/RushWind Content Hub/g' \
         -e 's/风行内容中台/锐风内容中台/g'
       replace "locales/$loc/ui.json" \
-        -e 's/© 2026 GoWind Team/© 2026 RushWind Team/'
+        -e 's/© 2026 GoWind Team/© 2026 RushWind Team/g' \
+        -e 's/© 2026 GoWind-Team/© 2026 RushWind-Team/g' \
+        -e 's/© 2026 Tim GoWind/© 2026 Tim RushWind/g' \
+        -e 's/© 2026 Equipe GoWind/© 2026 Equipe RushWind/g' \
+        -e 's/© 2026 Команда GoWind/© 2026 Команда RushWind/g'
       replace "locales/$loc/page.json" \
+        -e 's/Go + Vue/Rust + Vue/g' \
         -e 's/GoWind Content Hub/RushWind Content Hub/g' \
         -e 's/风行内容中台/锐风内容中台/g' \
         -e 's/gowind\.cloud/rushwind.cloud/g'
@@ -165,14 +165,19 @@ case "$FRONTEND" in
     replace config/index.ts \
       -e "s/'gowind-cms-app'/'rushwind-cms-app'/"
 
-    # messages 层（zh-CN / en-US，2026-11 批次扩张）。
-    for loc in zh-CN en-US; do
+    # messages 层：14 语言包（2026-12 批次 i18n 扩张）。
+    for loc in ar-SA de-DE en-US es-ES fr-FR id-ID ja-JP ko-KR pt-BR ru-RU th-TH vi-VN zh-CN zh-TW; do
       replace "messages/$loc/authentication.json" \
         -e 's/GoWind Content Hub/RushWind Content Hub/g' \
         -e 's/风行内容中台/锐风内容中台/g'
       replace "messages/$loc/ui.json" \
-        -e 's/© 2026 GoWind Team/© 2026 RushWind Team/'
+        -e 's/© 2026 GoWind Team/© 2026 RushWind Team/g' \
+        -e 's/© 2026 GoWind-Team/© 2026 RushWind-Team/g' \
+        -e 's/© 2026 Tim GoWind/© 2026 Tim RushWind/g' \
+        -e 's/© 2026 Equipe GoWind/© 2026 Equipe RushWind/g' \
+        -e 's/© 2026 Команда GoWind/© 2026 Команда RushWind/g'
       replace "messages/$loc/page.json" \
+        -e 's/Go + Taro/Rust + Taro/g' \
         -e 's/GoWind Content Hub/RushWind Content Hub/g' \
         -e 's/风行内容中台/锐风内容中台/g' \
         -e 's/gowind\.cloud/rushwind.cloud/g'
@@ -184,27 +189,19 @@ case "$FRONTEND" in
 
   flutter_app)
     # l10n 源（arb）与生成物（generated/）都随快照字节冻结——两边同步替换，
-    # 保持 flutter gen-l10n 语义一致。
-    replace lib/l10n/intl_zh_CN.arb \
-      -e 's/"appName": "GoWind CMS"/"appName": "RushWind CMS"/' \
-      -e 's/© 2026 GoWind CMS/© 2026 RushWind CMS/' \
-      -e 's/gowind\.dev/rushwind.dev/g'
+    # 保持 flutter gen-l10n 语义一致（2026-12 批次：语言包扩至 14 语）。
+    for loc in ar_SA de_DE en_US es_ES fr_FR id_ID ja_JP ko_KR pt_BR ru_RU th_TH vi_VN zh_CN zh_TW; do
+      replace "lib/l10n/intl_${loc}.arb" \
+        -e 's/GoWind CMS/RushWind CMS/g' \
+        -e 's/gowind\.dev/rushwind.dev/g'
 
-    replace lib/l10n/intl_en_US.arb \
-      -e 's/"appName": "GoWind CMS"/"appName": "RushWind CMS"/' \
-      -e 's/© 2026 GoWind CMS/© 2026 RushWind CMS/' \
-      -e 's/gowind\.dev/rushwind.dev/g'
+      replace "lib/generated/intl/messages_${loc}.dart" \
+        -e 's/GoWind CMS/RushWind CMS/g' \
+        -e 's/gowind\.dev/rushwind.dev/g'
+    done
 
     replace lib/generated/l10n.dart \
-      -e 's/GoWind CMS/RushWind CMS/' \
-      -e 's/gowind\.dev/rushwind.dev/g'
-
-    replace lib/generated/intl/messages_en_US.dart \
-      -e 's/GoWind CMS/RushWind CMS/' \
-      -e 's/gowind\.dev/rushwind.dev/g'
-
-    replace lib/generated/intl/messages_zh_CN.dart \
-      -e 's/GoWind CMS/RushWind CMS/' \
+      -e 's/GoWind CMS/RushWind CMS/g' \
       -e 's/gowind\.dev/rushwind.dev/g'
 
     # 工程面（2026-11 批次：产品名归一 GoWind Content Hub）。

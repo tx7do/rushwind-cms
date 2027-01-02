@@ -136,6 +136,7 @@ mod tests {
             tenant_id: None,
             user_id: None,
             username: Some(format!("u{id}")),
+            source: None,
             ip_address: None,
             geo_location: None,
             device_info: None,

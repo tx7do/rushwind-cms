@@ -11,6 +11,7 @@ import {fetchUserProfile} from '@/api/hooks/user-profile';
 import type {identityservicev1_User} from '@/api/generated/app/service/v1';
 import {useIsLogin} from '@/store/core/access/store';
 import {useI18nRouter} from '@/i18n/helpers';
+import {locales, localeNativeNames} from '@/i18n/config';
 
 type SheetKey = 'theme' | 'language' | null;
 
@@ -47,20 +48,15 @@ export default function SettingsPage() {
         dark: t('settings.preference.theme_dark'),
         auto: t('settings.preference.theme_auto'),
     };
-    const localeLabels: Record<SupportedLanguagesType, string> = {
-        'zh-CN': t('settings.preference.language_chinese'),
-        'en-US': t('settings.preference.language_english'),
-    };
-
     const themeOptions: OptionSheetOption[] = [
         {value: 'light', label: themeLabels.light, icon: 'carbon:sun'},
         {value: 'dark', label: themeLabels.dark, icon: 'carbon:moon'},
         {value: 'auto', label: themeLabels.auto, icon: 'carbon:screen'},
     ];
-    const languageOptions: OptionSheetOption[] = [
-        {value: 'zh-CN', label: localeLabels['zh-CN']},
-        {value: 'en-US', label: localeLabels['en-US']},
-    ];
+    const languageOptions: OptionSheetOption[] = locales.map(value => ({
+        value,
+        label: localeNativeNames[value],
+    }));
 
     const handleSelect = (value: string) => {
         if (sheet === 'theme') {
@@ -88,7 +84,7 @@ export default function SettingsPage() {
         },
         {
             label: t('settings.preference.language'),
-            status: localeLabels[app.locale],
+            status: localeNativeNames[app.locale],
             icon: 'carbon:language',
             onClick: () => setSheet('language'),
         },

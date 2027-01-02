@@ -2,12 +2,19 @@
  * 内容分发模块常量（平台/状态枚举展示）
  */
 
-type TFn = (key: string, options?: Record<string, any>) => string;
+type TFn = (key: string, options?: Record<string, unknown>) => string;
 
 const PLATFORM_COLOR_MAP: Record<string, string> = {
   PLATFORM_BLUESKY: 'geekblue',
   PLATFORM_MASTODON: 'purple',
   PLATFORM_DEVTO: 'volcano',
+  PLATFORM_TELEGRAM: 'blue',
+  PLATFORM_WORDPRESS: 'cyan',
+  PLATFORM_WECHAT_OA: 'green',
+  PLATFORM_NOSTR: 'orange',
+  PLATFORM_WEIBO: 'red',
+  PLATFORM_LINKEDIN: 'geekblue',
+  PLATFORM_METAWEBLOG: 'gold',
   DEFAULT: 'default',
 };
 
@@ -15,6 +22,12 @@ const PLATFORM_VALUES = [
   'PLATFORM_BLUESKY',
   'PLATFORM_MASTODON',
   'PLATFORM_DEVTO',
+  'PLATFORM_TELEGRAM',
+  'PLATFORM_WORDPRESS',
+  'PLATFORM_WECHAT_OA',
+  'PLATFORM_NOSTR',
+  'PLATFORM_WEIBO',
+  'PLATFORM_LINKEDIN',
 ] as const;
 
 const STATUS_COLOR_MAP: Record<string, string> = {

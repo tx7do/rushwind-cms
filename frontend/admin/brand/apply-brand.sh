@@ -36,12 +36,25 @@ case "$FRONTEND" in
       -e 's/companyName: "GoWind"/companyName: "RushWind"/' \
       -e 's|companySiteLink: "https://www.gowind.cloud"|companySiteLink: "https://github.com/tx7do/rushwind"|'
 
-    replace src/locales/zh-CN/_core/auth.json \
-      -e 's/风行CMS后台管理系统/锐风CMS后台管理系统/' \
-      -e 's/Copyright © {{year}} GoWind/Copyright © {{year}} RushWind/'
+    # 认证页系统标题与版权行（2026-12 批次：i18n 扩至 14 语 + 产品名归一
+    # GoWind Content Hub；zh-CN 标题上游改为「风行内容中枢」）。
+    for loc in ar-SA de-DE en-US es-ES fr-FR id-ID ja-JP ko-KR pt-BR ru-RU th-TH vi-VN zh-CN zh-TW; do
+      replace "src/locales/$loc/_core/auth.json" \
+        -e 's/GoWind Content Hub/RushWind Content Hub/g' \
+        -e 's/风行内容中枢/锐风内容中枢/g' \
+        -e 's/© {{year}} GoWind/© {{year}} RushWind/g'
+    done
 
-    replace src/locales/en-US/_core/auth.json \
-      -e 's/Copyright © {{year}} GoWind/Copyright © {{year}} RushWind/'
+    # 备份档案页说明文案中的对象存储前缀（用户可见，2026-12 批次新增；
+    # 命名空间随 .env 的 gowind-cms → rushwind-cms 口径统一）。
+    for loc in ar-SA de-DE en-US es-ES fr-FR id-ID ja-JP ko-KR pt-BR ru-RU th-TH vi-VN zh-CN zh-TW; do
+      replace "src/locales/$loc/_modules/backup.json" \
+        -e 's|gowind-cms/|rushwind-cms/|g'
+    done
+
+    # 用户布局页眉字标（用户可见 HTML 字标，2026-12 批次新增）。
+    replace src/layouts/UserLayout/index.tsx \
+      -e 's/>GOWIND</>RUSHWIND</'
 
     replace index.html \
       -e 's/content="GoWind CMS React AntD Vite"/content="RushWind CMS React AntD Vite"/' \

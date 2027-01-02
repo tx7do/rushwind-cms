@@ -13,7 +13,7 @@ import { searchOptionRender } from '@/components/common/searchSubmitter';
 import { ColumnSlidersIcon } from '@/components/common/columnSettingIcon';
 
 interface ApiLogPageProps {
-  userId: number | undefined;
+  userId: string | number | undefined;
 }
 
 /**
@@ -186,7 +186,7 @@ const ApiLogPage: React.FC<ApiLogPageProps> = ({ userId }) => {
       width: 180,
       hideInSearch: true,
       render: (_, record) => {
-        const info = record.deviceInfo as any;
+        const info = record.deviceInfo as { osName?: string; browserName?: string } | undefined;
         if (!info) return '-';
         return `${info.osName || ''} ${info.browserName || ''}`.trim() || '-';
       },
@@ -197,7 +197,7 @@ const ApiLogPage: React.FC<ApiLogPageProps> = ({ userId }) => {
       width: 150,
       hideInSearch: true,
       render: (_, record) => {
-        const geo = record.geoLocation as any;
+        const geo = record.geoLocation as { province?: string; city?: string } | undefined;
         if (!geo) return '-';
         return `${geo.province || ''} ${geo.city || ''}`.trim() || '-';
       },
@@ -218,7 +218,7 @@ const ApiLogPage: React.FC<ApiLogPageProps> = ({ userId }) => {
         actionRef={actionRef}
         columns={columns}
         request={async (params) => {
-          const formValues: Record<string, any> = {};
+          const formValues: Record<string, unknown> = {};
           Object.entries(params).forEach(([key, value]) => {
             if (!['current', 'pageSize'].includes(key) && value !== undefined) {
               formValues[key] = value;
@@ -245,10 +245,11 @@ const ApiLogPage: React.FC<ApiLogPageProps> = ({ userId }) => {
             total: Number(response.total ?? 0),
             success: true,
           };
-        
-}}
+        }}
         rowKey="id"
-        search={{ optionRender: searchOptionRender,
+        form={{ colon: false }}
+        search={{
+          optionRender: searchOptionRender,
           labelWidth: 'auto',
           defaultCollapsed: true,
         }}
@@ -265,7 +266,7 @@ const ApiLogPage: React.FC<ApiLogPageProps> = ({ userId }) => {
         }}
         size="middle"
         bordered
-        cardBordered={false}
+        cardBordered
         scroll={{ y: tableScrollY }}
       />
     </div>

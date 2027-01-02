@@ -1,22 +1,22 @@
 'use client';
 
 import {useMemo} from 'react';
+import {useTranslations} from 'next-intl';
 
 import XIcon from '@/plugins/xicon';
 import {usePreferences} from '@/core/preferences';
-import {useI18n} from '@/i18n';
+import {locales, localeNativeNames, useI18n} from '@/i18n';
 
 import {cn} from '@/lib/utils';
 
 export default function ControlPanel() {
+    const t = useTranslations('navbar');
     const {isDark, toggleTheme} = usePreferences();
     const {locale, changeLocale} = useI18n();
 
-    // 语言选项
-    const languageOptions = useMemo(() => [
-        {key: 'zh-CN', label: '中文'},
-        {key: 'en-US', label: 'English'}
-    ], []);
+    // 语言选项：原生名，不随界面语言变化
+    const languageOptions = useMemo(() =>
+        locales.map(key => ({key, label: localeNativeNames[key]})), []);
 
     // 切换语言
     const handleSelectLanguage = (key: string) => {
@@ -25,10 +25,9 @@ export default function ControlPanel() {
 
     return (
         <div className={cn(
-            'fixed top-8 end-8 z-100 flex gap-3 rounded-2xl border border-border bg-card p-2.5 px-3.5',
-            'backdrop-blur-md shadow-lg transition-all duration-300',
-            'hover:-translate-y-0.5 hover:shadow-xl',
-            'max-lg:top-4 max-lg:end-4 max-lg:p-1.5 max-lg:gap-1.5',
+            'fixed top-4 end-4 z-100 flex gap-2 rounded-xl border border-border bg-card/90 p-1.5',
+            'backdrop-blur-md shadow-md transition-all duration-300',
+            'hover:shadow-lg',
             'max-md:top-3 max-md:end-3 max-md:p-1 max-md:gap-1',
         )}>
             <select
@@ -56,7 +55,7 @@ export default function ControlPanel() {
                     'max-md:min-w-8 max-md:h-8 max-md:text-sm',
                 )}
                 onClick={toggleTheme}
-                aria-label="Toggle theme"
+                aria-label={t('aria.toggle_theme')}
             >
                 <XIcon key={isDark ? 'sun' : 'moon'} name={isDark ? 'carbon:sun' : 'carbon:moon'} size={18} className="theme-icon-animate"/>
             </button>

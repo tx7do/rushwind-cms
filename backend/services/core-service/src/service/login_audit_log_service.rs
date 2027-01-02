@@ -90,6 +90,7 @@ fn login_audit_proto(r: store::entities::sys_login_audit_logs::Model) -> auditv1
         tenant_id: r.tenant_id,
         user_id: r.user_id,
         username: r.username,
+        source: r.source,
         ip_address: r.ip_address,
         session_id: r.session_id,
         request_id: r.request_id,
@@ -116,6 +117,7 @@ pub async fn insert_login_audit(
         tenant_id: Set(d.tenant_id),
         user_id: Set(d.user_id),
         username: Set(d.username),
+        source: Set(d.source),
         ip_address: Set(d.ip_address),
         session_id: Set(d.session_id),
         request_id: Set(d.request_id),
@@ -283,6 +285,7 @@ mod coverage_tests {
             tenant_id: Some(0),
             user_id: Some(7),
             username: Some("admin".into()),
+            source: Some("admin".into()),
             ip_address: Some("127.0.0.1".into()),
             geo_location: None,
             session_id: Some("s-1".into()),
@@ -309,6 +312,7 @@ mod coverage_tests {
         assert_eq!(got.login_method, Some(1));
         assert_eq!(got.risk_level, Some(1));
         assert_eq!(got.risk_score, Some(2));
+        assert_eq!(got.source.as_deref(), Some("admin"));
         // The exact ordinals ride the declared converters.
         assert_eq!(got.action_type, action_type_num(Some("LOGIN")));
         assert_eq!(got.status, status_num(Some("SUCCESS")));

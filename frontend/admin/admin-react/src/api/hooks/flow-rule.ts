@@ -32,14 +32,14 @@ export const FLOW_EVENT_OPTIONS = [
 
 /** 实体状态条件候选 */
 export const FLOW_STATUS_CONDITION_OPTIONS = [
-  { value: '', label: '-' },
-  { value: 'POST_STATUS_PUBLISHED', label: 'POST_STATUS_PUBLISHED' },
-  { value: 'POST_STATUS_DRAFT', label: 'POST_STATUS_DRAFT' },
-  { value: 'POST_STATUS_SCHEDULED', label: 'POST_STATUS_SCHEDULED' },
-  { value: 'POST_STATUS_ARCHIVED', label: 'POST_STATUS_ARCHIVED' },
-  { value: 'PAGE_STATUS_PUBLISHED', label: 'PAGE_STATUS_PUBLISHED' },
-  { value: 'PAGE_STATUS_DRAFT', label: 'PAGE_STATUS_DRAFT' },
-];
+  { value: '', labelKey: 'statusAny' },
+  { value: 'POST_STATUS_PUBLISHED', labelKey: 'statusPostPublished' },
+  { value: 'POST_STATUS_DRAFT', labelKey: 'statusPostDraft' },
+  { value: 'POST_STATUS_SCHEDULED', labelKey: 'statusPostScheduled' },
+  { value: 'POST_STATUS_ARCHIVED', labelKey: 'statusPostArchived' },
+  { value: 'PAGE_STATUS_PUBLISHED', labelKey: 'statusPagePublished' },
+  { value: 'PAGE_STATUS_DRAFT', labelKey: 'statusPageDraft' },
+] as const;
 
 export function useListFlowRules(
   options?: UseQueryOptions<flowservicev1_ListFlowRuleResponse, Error>,

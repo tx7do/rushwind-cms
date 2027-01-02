@@ -3,11 +3,40 @@ import React, { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { ConfigProvider, Watermark, theme as antdTheme, type ThemeConfig } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import enUS from 'antd/locale/en_US';
-// import jaJP from 'antd/locale/ja_JP';
-import { ProConfigProvider, enUSIntl, zhCNIntl } from '@ant-design/pro-components';
+import zhTW from 'antd/locale/zh_TW';
+import jaJP from 'antd/locale/ja_JP';
+import koKR from 'antd/locale/ko_KR';
+import esES from 'antd/locale/es_ES';
+import frFR from 'antd/locale/fr_FR';
+import arEG from 'antd/locale/ar_EG';
+import deDE from 'antd/locale/de_DE';
+import ptBR from 'antd/locale/pt_BR';
+import ruRU from 'antd/locale/ru_RU';
+import viVN from 'antd/locale/vi_VN';
+import thTH from 'antd/locale/th_TH';
+import idID from 'antd/locale/id_ID';
+import type { Locale } from 'antd/es/locale';
+import {
+  ProConfigProvider,
+  enUSIntl,
+  zhCNIntl,
+  zhTWIntl,
+  jaJPIntl,
+  koKRIntl,
+  esESIntl,
+  frFRIntl,
+  arEGIntl,
+  deDEIntl,
+  ptBRIntl,
+  ruRUIntl,
+  viVNIntl,
+  thTHIntl,
+  idIDIntl,
+} from '@ant-design/pro-components';
 import i18n from 'i18next';
 
 import { usePreferencesStore } from '../../store';
+import { useDirectionStore } from '@/stores/direction';
 import {
   DARK_PALETTE,
   LIGHT_PALETTE,
@@ -24,9 +53,39 @@ export interface ThemeProviderProps {
   children: React.ReactNode;
 }
 
-const localeMap: Record<SupportedLanguagesType, any> = {
+const localeMap: Record<SupportedLanguagesType, Locale> = {
   'zh-CN': zhCN,
   'en-US': enUS,
+  'zh-TW': zhTW,
+  'ja-JP': jaJP,
+  'ko-KR': koKR,
+  'es-ES': esES,
+  'fr-FR': frFR,
+  'ar-SA': arEG,
+  'de-DE': deDE,
+  'pt-BR': ptBR,
+  'ru-RU': ruRU,
+  'vi-VN': viVN,
+  'th-TH': thTH,
+  'id-ID': idID,
+};
+
+// ProComponents 内置文案（表格/表单/分页等）的语言包，与 antd locale 一一对应
+const proIntlMap: Record<SupportedLanguagesType, typeof enUSIntl> = {
+  'zh-CN': zhCNIntl,
+  'en-US': enUSIntl,
+  'zh-TW': zhTWIntl,
+  'ja-JP': jaJPIntl,
+  'ko-KR': koKRIntl,
+  'es-ES': esESIntl,
+  'fr-FR': frFRIntl,
+  'ar-SA': arEGIntl,
+  'de-DE': deDEIntl,
+  'pt-BR': ptBRIntl,
+  'ru-RU': ruRUIntl,
+  'vi-VN': viVNIntl,
+  'th-TH': thTHIntl,
+  'id-ID': idIDIntl,
 };
 
 /**
@@ -37,15 +96,18 @@ export const ThemeProvider = ({ children }: ThemeProviderProps) => {
   // 1. 精确订阅偏好设置（分别订阅 theme 和 app 模块）
   const themePrefs = usePreferencesStore((state) => state.preferences.theme);
   const appPrefs = usePreferencesStore((state) => state.preferences.app);
+  const direction = useDirectionStore((state) => state.direction);
 
   // 2. 系统主题监听（仅当 mode === 'auto' 时生效）
-  const [systemIsDark, setSystemIsDark] = useState(false);
+  const [systemIsDark, setSystemIsDark] = useState(
+    () =>
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches,
+  );
   useEffect(() => {
     if (themePrefs.mode !== 'auto') return;
 
     const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
-    setSystemIsDark(mediaQuery.matches);
-
     const handleChange = (e: MediaQueryListEvent) => setSystemIsDark(e.matches);
     mediaQuery.addEventListener('change', handleChange);
     return () => mediaQuery.removeEventListener('change', handleChange);
@@ -178,7 +240,7 @@ export const ThemeProvider = ({ children }: ThemeProviderProps) => {
   // 6.1 ProComponents 搜索表单按钮文案统一为「搜索」（内置 zh_CN 是「查询」），
   //     其余文案透传对应内置语言包
   const proIntl = useMemo(() => {
-    const base = appPrefs.locale === 'en-US' ? enUSIntl : zhCNIntl;
+    const base = proIntlMap[appPrefs.locale] ?? zhCNIntl;
     return {
       locale: base.locale,
       getMessage: (id: string, defaultMessage: string) =>
@@ -202,6 +264,7 @@ export const ThemeProvider = ({ children }: ThemeProviderProps) => {
     <ConfigProvider
       theme={themeConfig}
       locale={locale}
+      direction={direction}
       wave={{ disabled: true }} // 关闭点击波纹，提升 Admin 操作手感
     >
       <ProConfigProvider intl={proIntl}>

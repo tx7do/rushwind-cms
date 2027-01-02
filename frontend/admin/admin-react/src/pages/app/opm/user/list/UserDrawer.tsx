@@ -1,7 +1,7 @@
 import { useRef, useState, useEffect } from 'react';
 import type { ProFormInstance } from '@ant-design/pro-components';
-import { DrawerForm, ProFormText, ProFormRadio, ProFormTextArea } from '@ant-design/pro-components';
-import { App, TreeSelect, Select, Form } from 'antd';
+import { DrawerForm, ProFormText, ProFormTextArea } from '@ant-design/pro-components';
+import { App, TreeSelect, Select, Form, Segmented } from 'antd';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 
@@ -19,7 +19,7 @@ import { buildOrgTreeSelectData } from './tree-utils';
 interface UserDrawerProps {
   open: boolean;
   mode: 'create' | 'edit';
-  data?: any;
+  data?: Record<string, unknown> | null;
   tenantId: string | undefined;
   onClose: () => void;
   onSuccess: () => void;
@@ -53,8 +53,8 @@ const UserDrawer: React.FC<UserDrawerProps> = ({
   );
 
   // 下拉数据
-  const [roleTreeData, setRoleTreeData] = useState<any[]>([]);
-  const [orgUnitTreeData, setOrgUnitTreeData] = useState<any[]>([]);
+  const [roleTreeData, setRoleTreeData] = useState<RoleTreeNode[]>([]);
+  const [orgUnitTreeData, setOrgUnitTreeData] = useState<ReturnType<typeof buildOrgTreeSelectData>>([]);
   const [positionOptions, setPositionOptions] = useState<{ label: string; value: string }[]>([]);
 
   // 加载下拉数据
@@ -75,7 +75,10 @@ const UserDrawer: React.FC<UserDrawerProps> = ({
           const tree = buildRoleTreeSelect(res?.items || []);
           setRoleTreeData(tree);
         })
-        .catch(() => setRoleTreeData([]));
+        .catch((error: unknown) => {
+          console.error('fetch roles failed:', error);
+          setRoleTreeData([]);
+        });
 
       // 组织
       fetchListOrgUnits(
@@ -85,18 +88,24 @@ const UserDrawer: React.FC<UserDrawerProps> = ({
           const tree = buildOrgTreeSelectData(res?.items || []);
           setOrgUnitTreeData(tree);
         })
-        .catch(() => setOrgUnitTreeData([]));
+        .catch((error: unknown) => {
+          console.error('fetch org units failed:', error);
+          setOrgUnitTreeData([]);
+        });
 
       // 职位
       fetchListPositions(new PaginationQuery({ formValues: { status: 'ON' } }))
         .then((res) => {
-          const opts = (res.items || []).map((item: any) => ({
+          const opts = (res.items || []).map((item: { name?: string; id?: string }) => ({
             label: item.name || '',
-            value: item.id,
+            value: item.id ?? '',
           }));
           setPositionOptions(opts);
         })
-        .catch(() => setPositionOptions([]));
+        .catch((error: unknown) => {
+          console.error('fetch positions failed:', error);
+          setPositionOptions([]);
+        });
     }
   }, [open, tenantId]);
 
@@ -149,7 +158,7 @@ const UserDrawer: React.FC<UserDrawerProps> = ({
   });
 
   // 提交表单
-  const handleSubmit = async (values: Record<string, any>) => {
+  const handleSubmit = async (values: Record<string, unknown>) => {
     try {
       setConfirmLoading(true);
 
@@ -164,17 +173,18 @@ const UserDrawer: React.FC<UserDrawerProps> = ({
         if (!updateValues.password) {
           delete updateValues.password;
         }
-        await updateMutation.mutateAsync({ id: data.id, values: updateValues });
+        await updateMutation.mutateAsync({ id: String(data.id), values: updateValues });
       } else {
         // 创建：需要 data + password 包装
         const { password, ...restValues } = values;
         await createMutation.mutateAsync({
-          data: restValues as any,
-          password: password || undefined,
+          data: restValues as Parameters<typeof createMutation.mutateAsync>[0]['data'],
+          password: (password as string | undefined) || undefined,
         });
       }
       return true;
-    } catch {
+    } catch (error) {
+      console.error('save user failed:', error);
       return false;
     } finally {
       setConfirmLoading(false);
@@ -202,134 +212,154 @@ const UserDrawer: React.FC<UserDrawerProps> = ({
         },
         resetButtonProps: { onClick: guardClose },
       }}
-      drawerProps={{ destroyOnHidden: true, onClose: guardClose, size: 600 }}
-      layout="horizontal"
-      labelCol={{ flex: '0 0 120px' }}
-      wrapperCol={{ flex: 'auto' }}
+      drawerProps={{ destroyOnHidden: true, onClose: guardClose, size: 640 }}
+      layout="vertical"
     >
-      <ProFormText
-        name="username"
-        label={t('username')}
-        placeholder={t('usernamePlaceholder')}
-        rules={[{ required: true, message: t('requiredUsername') }]}
-        fieldProps={{
-          allowClear: true,
-          disabled: mode === 'edit',
-        }}
-      />
+      <div className="space-y-4">
+        {/* 卡片 1：账号信息 */}
+        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 dark:border-[#243247] dark:bg-[#0f172a]/55">
+          <div className="mb-3 border-b border-slate-200 pb-2 text-xs font-semibold tracking-wider text-slate-500 uppercase dark:border-[#243247] dark:text-slate-400">
+            {t('sectionAccount')}
+          </div>
+          <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+            <ProFormText
+              name="username"
+              label={t('username')}
+              placeholder={t('usernamePlaceholder')}
+              rules={[{ required: true, message: t('requiredUsername') }]}
+              fieldProps={{
+                allowClear: true,
+                disabled: mode === 'edit',
+                className: 'font-mono',
+              }}
+            />
 
-      <ProFormText.Password
-        name="password"
-        label={t('password')}
-        placeholder={t('passwordPlaceholder')}
-        fieldProps={{ allowClear: true }}
-      />
+            <ProFormText.Password
+              name="password"
+              label={t('password')}
+              placeholder={t('passwordPlaceholder')}
+              fieldProps={{ allowClear: true }}
+            />
 
-      {/* 角色 - TreeSelect 多选（后端要求 role_ids 必填，必填校验前置避免裸 400） */}
-      <Form.Item
-        name="roleIds"
-        label={t('roleIds')}
-        rules={mode === 'create' ? [{ required: true, message: t('requiredRoleIds') }] : undefined}
-      >
-        <TreeSelect
-          treeData={roleTreeData}
-          placeholder={t('roleIdsPlaceholder')}
-          allowClear
-          showSearch
-          multiple
-          treeDefaultExpandAll={false}
-          style={{ width: '100%' }}
-        />
-      </Form.Item>
+            <ProFormText
+              name="nickname"
+              label={t('nickname')}
+              placeholder={t('nicknamePlaceholder')}
+              rules={[{ required: true, message: t('requiredNickname') }]}
+              fieldProps={{ allowClear: true }}
+            />
 
-      {/* 组织 - TreeSelect 多选 */}
-      <Form.Item
-        name="orgUnitIds"
-        label={t('orgUnitIds')}
-      >
-        <TreeSelect
-          treeData={orgUnitTreeData}
-          placeholder={t('orgUnitIdsPlaceholder')}
-          allowClear
-          showSearch
-          multiple
-          treeDefaultExpandAll
-          style={{ width: '100%' }}
-        />
-      </Form.Item>
+            <ProFormText
+              name="realname"
+              label={t('realname')}
+              placeholder={t('realnamePlaceholder')}
+              fieldProps={{ allowClear: true }}
+            />
 
-      {/* 职位 - Select 多选 */}
-      <Form.Item
-        name="positionIds"
-        label={t('positionIds')}
-      >
-        <Select
-          mode="multiple"
-          options={positionOptions}
-          placeholder={t('positionIdsPlaceholder')}
-          allowClear
-          showSearch
-          style={{ width: '100%' }}
-        />
-      </Form.Item>
+            {!userHiddenFields.has('email') && (
+              <ProFormText
+                name="email"
+                label={t('email')}
+                placeholder={t('emailPlaceholder')}
+                rules={[{ required: true, message: t('requiredEmail') }]}
+                fieldProps={{ allowClear: true, className: 'font-mono' }}
+                formItemProps={{ className: '!mb-0' }}
+              />
+            )}
 
-      {/* 性别 */}
-      <ProFormRadio.Group
-        name="gender"
-        label={t('gender')}
-        options={getGenderOptions(t)}
-        fieldProps={{ optionType: 'button', buttonStyle: 'solid' }}
-      />
+            {!userHiddenFields.has('mobile') && (
+              <ProFormText
+                name="mobile"
+                label={t('mobile')}
+                placeholder={t('mobilePlaceholder')}
+                fieldProps={{ allowClear: true, className: 'font-mono tabular-nums' }}
+                formItemProps={{ className: '!mb-0' }}
+              />
+            )}
+          </div>
+        </div>
 
-      <ProFormText
-        name="nickname"
-        label={t('nickname')}
-        placeholder={t('nicknamePlaceholder')}
-        rules={[{ required: true, message: t('requiredNickname') }]}
-        fieldProps={{ allowClear: true }}
-      />
+        {/* 卡片 2：归属与权限 */}
+        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 dark:border-[#243247] dark:bg-[#0f172a]/55">
+          <div className="mb-3 border-b border-slate-200 pb-2 text-xs font-semibold tracking-wider text-slate-500 uppercase dark:border-[#243247] dark:text-slate-400">
+            {t('sectionOwnership')}
+          </div>
+          {/* 角色 - TreeSelect 多选（后端要求 role_ids 必填，必填校验前置避免裸 400） */}
+          <Form.Item
+            name="roleIds"
+            label={t('roleIds')}
+            rules={mode === 'create' ? [{ required: true, message: t('requiredRoleIds') }] : undefined}
+          >
+            <TreeSelect
+              treeData={roleTreeData}
+              placeholder={t('roleIdsPlaceholder')}
+              allowClear
+              showSearch
+              multiple
+              treeDefaultExpandAll={false}
+              style={{ width: '100%' }}
+            />
+          </Form.Item>
 
-      <ProFormText
-        name="realname"
-        label={t('realname')}
-        placeholder={t('realnamePlaceholder')}
-        fieldProps={{ allowClear: true }}
-      />
+          <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+            {/* 组织 - TreeSelect 多选 */}
+            <Form.Item name="orgUnitIds" label={t('orgUnitIds')} className="!mb-0">
+              <TreeSelect
+                treeData={orgUnitTreeData}
+                placeholder={t('orgUnitIdsPlaceholder')}
+                allowClear
+                showSearch
+                multiple
+                treeDefaultExpandAll
+                style={{ width: '100%' }}
+              />
+            </Form.Item>
 
-      {!userHiddenFields.has('email') && (
-        <ProFormText
-          name="email"
-          label={t('email')}
-          placeholder={t('emailPlaceholder')}
-          rules={[{ required: true, message: t('requiredEmail') }]}
-          fieldProps={{ allowClear: true }}
-        />
-      )}
+            {/* 职位 - Select 多选 */}
+            <Form.Item name="positionIds" label={t('positionIds')} className="!mb-0">
+              <Select
+                mode="multiple"
+                options={positionOptions}
+                placeholder={t('positionIdsPlaceholder')}
+                allowClear
+                showSearch
+                style={{ width: '100%' }}
+              />
+            </Form.Item>
+          </div>
+        </div>
 
-      {!userHiddenFields.has('mobile') && (
-        <ProFormText
-          name="mobile"
-          label={t('mobile')}
-          placeholder={t('mobilePlaceholder')}
-          fieldProps={{ allowClear: true }}
-        />
-      )}
+        {/* 卡片 3：其他信息 */}
+        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 dark:border-[#243247] dark:bg-[#0f172a]/55">
+          <div className="mb-3 border-b border-slate-200 pb-2 text-xs font-semibold tracking-wider text-slate-500 uppercase dark:border-[#243247] dark:text-slate-400">
+            {t('sectionOther')}
+          </div>
+          <div className="mb-4 flex flex-col gap-4">
+            {/* 性别 */}
+            <Form.Item name="gender" label={t('gender')} className="!mb-0">
+              <Segmented options={getGenderOptions(t)} />
+            </Form.Item>
 
-      {/* 状态 */}
-      <ProFormRadio.Group
-        name="status"
-        label={t('status')}
-        rules={[{ required: true, message: t('requiredStatus') }]}
-        options={getUserStatusOptions(t)}
-        fieldProps={{ optionType: 'button', buttonStyle: 'solid' }}
-      />
+            {/* 状态 */}
+            <Form.Item
+              name="status"
+              label={t('status')}
+              rules={[{ required: true, message: t('requiredStatus') }]}
+              className="!mb-0"
+            >
+              <Segmented block options={getUserStatusOptions(t)} />
+            </Form.Item>
+          </div>
 
-      <ProFormTextArea
-        name="remark"
-        label={t('remark')}
-        placeholder={t('remarkPlaceholder')}
-        fieldProps={{ allowClear: true, rows: 3 }}
-      />
+          <ProFormTextArea
+            name="remark"
+            label={t('remark')}
+            placeholder={t('remarkPlaceholder')}
+            fieldProps={{ allowClear: true, rows: 3 }}
+            formItemProps={{ className: '!mb-0' }}
+          />
+        </div>
+      </div>
     </DrawerForm>
   );
 };
@@ -341,11 +371,19 @@ export default UserDrawer;
 /**
  * 将角色扁平列表构建为 TreeSelect 数据
  */
-function buildRoleTreeSelect(items: any[]): any[] {
+interface RoleTreeNode {
+  value: string | number;
+  label: string;
+  title: string;
+  children?: RoleTreeNode[];
+  parentId?: string | number;
+}
+
+function buildRoleTreeSelect(items: Array<{ id?: string | number; name?: string; parentId?: string | number }>): RoleTreeNode[] {
   if (!items || items.length === 0) return [];
 
-  const map = new Map<number, any>();
-  const roots: any[] = [];
+  const map = new Map<string | number, RoleTreeNode>();
+  const roots: RoleTreeNode[] = [];
 
   items.forEach((item) => {
     if (item.id == null) return;
@@ -360,14 +398,14 @@ function buildRoleTreeSelect(items: any[]): any[] {
 
   map.forEach((node) => {
     if (node.parentId && map.has(node.parentId)) {
-      map.get(node.parentId)!.children.push(node);
+      map.get(node.parentId)!.children!.push(node);
     } else {
       roots.push(node);
     }
   });
 
   // 清理空 children
-  const cleanEmpty = (nodes: any[]) => {
+  const cleanEmpty = (nodes: RoleTreeNode[]) => {
     nodes.forEach((n) => {
       if (n.children && n.children.length === 0) {
         delete n.children;

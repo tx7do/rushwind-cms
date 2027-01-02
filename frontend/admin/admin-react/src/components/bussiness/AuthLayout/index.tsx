@@ -3,7 +3,7 @@ import { Button, Tooltip } from 'antd';
 import React from 'react';
 import { useTranslation } from 'react-i18next';
 
-import SloganIcon from './icons/SloganIcon';
+import SloganIcon from '@/layouts/UserLayout/components/SloganIcon';
 import { usePreferences } from '@/core/preferences/hooks/usePreferences';
 import { useLocale } from '@/core/preferences/hooks/useLocale';
 
@@ -34,13 +34,12 @@ export interface AuthLayoutProps {
 const AuthLayout: React.FC<AuthLayoutProps> = ({ title, description, children, footerLink }) => {
   const { t } = useTranslation('auth');
   const { theme, toggleTheme, setThemeMode, copyright } = usePreferences();
-  const { locale, toggleLocale } = useLocale();
+  const { localeName, toggleLocale } = useLocale();
 
   // 切换主题
   const handleToggleTheme = () => {
     toggleTheme();
-  };
-
+  }
 
   // 监听系统主题变化
   React.useEffect(() => {
@@ -70,7 +69,7 @@ const AuthLayout: React.FC<AuthLayoutProps> = ({ title, description, children, f
             icon={<GlobalOutlined />}
             onClick={handleToggleLanguage}
           >
-            {locale === 'zh-CN' ? t('langZhCN') : t('langEnUS')}
+            {localeName}
           </Button>
         </Tooltip>
         <Tooltip

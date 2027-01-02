@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ProColumns, ActionType } from '@ant-design/pro-components';
 import TableActions from '@/components/common/TableActions';
 import ListTable from '@/components/common/ListTable';
@@ -12,7 +12,7 @@ import {
   ProFormSwitch,
   ProFormDependency,
 } from '@ant-design/pro-components';
-import { Button, Tag, App } from 'antd';
+import { Button, Tag, App, Typography } from 'antd';
 import type { ProFormItemProps } from '@ant-design/pro-components';
 import { EditOutlined, DeleteOutlined, PlusOutlined, SendOutlined } from '@ant-design/icons';
 import { useQueryClient } from '@tanstack/react-query';
@@ -30,7 +30,7 @@ import {
   useCreateNotificationChannel,
 } from '@/api/hooks/notification-channel';
 import { useListChannelSchemas, type ChannelSchema } from '@/api/hooks/notification-channel-schema';
-import { useProTableScrollY } from '@/hooks/useProTableScrollY';
+import { useUserStore } from '@/stores/user';
 import ContentContainer from '@/layouts/components/PageContainer/ContentContainer';
 import { ColumnSlidersIcon } from '@/components/common/columnSettingIcon';
 import { useDrawerCloseGuard } from '@/components/common/use-drawer-close-guard';
@@ -125,8 +125,6 @@ const NotificationChannelManagement = () => {
   const actionRef = useRef<ActionType>(null);
   const queryClient = useQueryClient();
   const { message } = App.useApp();
-  const containerRef = useRef<HTMLDivElement>(null);
-  const tableScrollY = useProTableScrollY(containerRef);
 
   // 扩展渠道 schema：展示名/分组/动态表单的唯一数据源
   const schemasQuery = useListChannelSchemas();
@@ -136,6 +134,8 @@ const NotificationChannelManagement = () => {
     [schemas],
   );
   const isExtType = (t?: string) => !!t && schemaByType.has(t);
+  // 身份分支：租户管理员仅可自建 WEBHOOK/EXT 渠道（EMAIL/SMS 凭据是平台资产，后端同样拒绝）
+  const isPlatformAdmin = useUserStore((s) => s.accessCodes.includes('sys:platform_admin'));
   // 类型下拉按 schema 分组（EXT 部分），EMAIL/WEBHOOK 固定在最前
   const extTypeOptions = useMemo(() => {
     const groups = new Map<string, { label: string; value: string }[]>();
@@ -154,6 +154,15 @@ const NotificationChannelManagement = () => {
   const [drawerMode, setDrawerMode] = useState<'create' | 'edit'>('create');
   const [selected, setSelected] = useState<NotificationChannel | undefined>();
   const [testTarget, setTestTarget] = useState<NotificationChannel | undefined>();
+  const [hideRemarkColumn, setHideRemarkColumn] = useState(() => window.innerWidth < 1440);
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 1439px)');
+    const sync = () => setHideRemarkColumn(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
 
   const refresh = () => {
     actionRef.current?.reload();
@@ -251,20 +260,45 @@ const NotificationChannelManagement = () => {
     }
   };
 
+  const searchTypeOptions = useMemo(() => {
+    const groups = extTypeOptions.map((g) => ({
+      label: g.label,
+      title: g.label,
+      options: g.options,
+    }));
+    const base = [
+      { label: t('typeEmail'), value: 'EMAIL' },
+      { label: t('typeWebhook'), value: 'WEBHOOK' },
+    ];
+    return [...base, ...groups];
+  }, [extTypeOptions, t]);
+
+  const tlsLabelMap: Record<string, string> = {
+    NONE: t('tlsNone'),
+    START_TLS: t('tlsStartTls'),
+    SSL: t('tlsSsl'),
+  };
+
   const columns: ProColumns<NotificationChannel>[] = [
     {
       title: t('name'),
       dataIndex: 'name',
-      width: 150,
+      width: 180,
       ellipsis: true,
     },
     {
       title: t('type'),
       dataIndex: 'type',
-      width: 100,
+      width: 140,
+      valueType: 'select',
+      fieldProps: {
+        allowClear: true,
+        showSearch: true,
+        options: searchTypeOptions,
+      },
       render: (_, record) =>
         record.type ? (
-          <Tag color={CHANNEL_TYPE_COLOR[record.type] ?? EXT_TAG_COLOR}>
+          <Tag color={CHANNEL_TYPE_COLOR[record.type] ?? EXT_TAG_COLOR} className="m-0">
             {schemaByType.get(record.type)?.label ?? t(CHANNEL_TYPE_LABEL_KEY[record.type] ?? record.type)}
           </Tag>
         ) : (
@@ -272,90 +306,126 @@ const NotificationChannelManagement = () => {
         ),
     },
     {
-      title: t('smtpHost'),
-      dataIndex: 'smtpHost',
-      width: 160,
-      ellipsis: true,
-      render: (_, record) => record.smtpHost || '-',
-    },
-    {
-      title: t('smtpPort'),
-      dataIndex: 'smtpPort',
-      width: 90,
-      render: (_, record) => record.smtpPort ?? '-',
-    },
-    {
-      title: t('smtpFrom'),
-      dataIndex: 'smtpFrom',
-      width: 180,
-      ellipsis: true,
-      render: (_, record) => record.smtpFrom || '-',
-    },
-    {
-      title: t('smtpTls'),
-      dataIndex: 'smtpTls',
-      width: 110,
+      title: t('configSummary'),
+      dataIndex: 'configSummary',
+      search: false,
+      width: 340,
       render: (_, record) => {
-        const map: Record<string, string> = {
-          NONE: t('tlsNone'),
-          START_TLS: t('tlsStartTls'),
-          SSL: t('tlsSsl'),
-        };
-        return map[record.smtpTls || ''] || record.smtpTls || '-';
+        if (record.type === 'EMAIL') {
+          const endpoint = [record.smtpHost, record.smtpPort].filter(Boolean).join(':');
+          const tlsLabel = record.smtpTls ? tlsLabelMap[record.smtpTls] || record.smtpTls : '';
+          return (
+            <div className="flex min-w-0 flex-col gap-0.5 text-xs">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate font-mono text-slate-700 dark:text-slate-200">
+                  {endpoint || '-'}
+                </span>
+                {tlsLabel ? (
+                  <Tag className="m-0 shrink-0 px-1.5 py-0 text-[11px] leading-[18px]">
+                    {tlsLabel}
+                  </Tag>
+                ) : null}
+              </div>
+              {record.smtpFrom ? (
+                <span className="truncate text-slate-500 dark:text-slate-400">
+                  {record.smtpFrom}
+                </span>
+              ) : null}
+            </div>
+          );
+        }
+        if (record.type === 'WEBHOOK') {
+          const styleKey = signStyleKeyOf(record);
+          return (
+            <div className="flex min-w-0 items-center gap-1.5 text-xs">
+              {record.webhookUrl ? (
+                <Typography.Text
+                  copyable={{ text: record.webhookUrl }}
+                  ellipsis={{ tooltip: record.webhookUrl }}
+                  className="max-w-[230px] font-mono text-xs"
+                >
+                  {record.webhookUrl}
+                </Typography.Text>
+              ) : (
+                <span className="text-slate-400">-</span>
+              )}
+              {styleKey ? (
+                <Tag className="m-0 shrink-0 px-1.5 py-0 text-[11px] leading-[18px]">
+                  {t(styleKey)}
+                </Tag>
+              ) : null}
+            </div>
+          );
+        }
+        // EXT_* 扩展渠道：若有脱敏 settings 对象，摘要展示非空键数量或首个可读值
+        if (isExtType(record.type)) {
+          const parsed = record.settings ? safeParseSettings(record.settings) : undefined;
+          if (!parsed) return <span className="text-slate-400">-</span>;
+          const entries = Object.entries(parsed).filter(([, v]) => v !== '' && v != null);
+          if (entries.length === 0) return <span className="text-slate-400">-</span>;
+          const preview = entries
+            .slice(0, 2)
+            .map(([k, v]) => `${k}: ${String(v)}`)
+            .join(' · ');
+          return (
+            <span className="block truncate font-mono text-xs text-slate-500 dark:text-slate-400" title={preview}>
+              {preview}
+            </span>
+          );
+        }
+        return <span className="text-slate-400">-</span>;
       },
     },
     {
-      title: t('webhookUrl'),
-      dataIndex: 'webhookUrl',
-      width: 200,
-      ellipsis: true,
-      render: (_, record) => record.webhookUrl || '-',
-    },
-    {
-      title: t('webhookSignStyle'),
-      dataIndex: 'webhookSignStyle',
-      width: 140,
-      render: (_, record) => {
-        const key = signStyleKeyOf(record);
-        return key ? <Tag>{t(key)}</Tag> : '-';
-      },
-    },
-    {
-      title: t('hasPassword'),
+      title: t('credential'),
       dataIndex: 'hasPassword',
+      search: false,
       width: 100,
-      render: (_, record) =>
-        record.hasPassword ? (
-          <Tag color="green">{t('passwordSet')}</Tag>
-        ) : (
-          <Tag>{t('passwordNotSet')}</Tag>
-        ),
-    },
-    {
-      title: t('hasWebhookSecret'),
-      dataIndex: 'hasWebhookSecret',
-      width: 100,
-      render: (_, record) =>
-        record.hasWebhookSecret ? (
-          <Tag color="green">{t('passwordSet')}</Tag>
-        ) : (
-          <Tag>{t('passwordNotSet')}</Tag>
-        ),
+      render: (_, record) => {
+        if (record.type === 'EMAIL') {
+          return record.hasPassword ? (
+            <Tag color="green" className="m-0">{t('passwordSet')}</Tag>
+          ) : (
+            <Tag className="m-0">{t('passwordNotSet')}</Tag>
+          );
+        }
+        if (record.type === 'WEBHOOK') {
+          return record.hasWebhookSecret ? (
+            <Tag color="green" className="m-0">{t('passwordSet')}</Tag>
+          ) : (
+            <Tag className="m-0">{t('passwordNotSet')}</Tag>
+          );
+        }
+        return <span className="text-slate-400">-</span>;
+      },
     },
     {
       title: t('enabled'),
       dataIndex: 'enabled',
-      width: 90,
+      width: 96,
+      valueType: 'select',
+      fieldProps: {
+        allowClear: true,
+        options: [
+          { label: t('enabledOn'), value: true },
+          { label: t('enabledOff'), value: false },
+        ],
+      },
       render: (_, record) =>
-        record.enabled ? <Tag color="success">{t('enabledOn')}</Tag> : <Tag>{t('enabledOff')}</Tag>,
+        record.enabled ? (
+          <Tag color="success" className="m-0">{t('enabledOn')}</Tag>
+        ) : (
+          <Tag className="m-0">{t('enabledOff')}</Tag>
+        ),
     },
     {
       title: t('remark'),
       dataIndex: 'remark',
+      search: false,
       width: 140,
       ellipsis: true,
-      hideInTable: window.innerWidth < 1600,
-      render: (_, record) => record.remark || '-',
+      hideInTable: hideRemarkColumn,
+      render: (_, record) => record.remark || <span className="text-slate-400">-</span>,
     },
     {
       title: t('actions'),
@@ -402,8 +472,9 @@ const NotificationChannelManagement = () => {
 
   return (
     <ContentContainer heightMode="fixed" padding="16px" bottomMargin={0}>
-      <div ref={containerRef} className="page-container-content">
+      <div className="page-container-content flex flex-col">
         <ListTable<NotificationChannel>
+          headerTitle={t('moduleName', { defaultValue: '通知渠道' })}
           actionRef={actionRef}
           columns={columns}
           request={async (params) => {
@@ -417,7 +488,12 @@ const NotificationChannelManagement = () => {
             return { data: response.items || [], total: Number(response.total) || 0, success: true };
           }}
           rowKey="id"
-          search={false}
+          search={{
+            labelWidth: 'auto',
+            defaultCollapsed: false,
+            collapseRender: false,
+            span: 6,
+          }}
           pagination={{
             defaultPageSize: TABLE.DEFAULT_PAGE_SIZE,
             showSizeChanger: true,
@@ -440,7 +516,7 @@ const NotificationChannelManagement = () => {
           ]}
           size="middle"
           bordered
-          scroll={{ y: tableScrollY, x: 1720 }}
+          scroll={{ x: 1720 }}
         />
       </div>
 
@@ -480,7 +556,8 @@ const NotificationChannelManagement = () => {
           name="type"
           label={t('type')}
           options={[
-            { label: t('typeEmail'), value: 'EMAIL' },
+            // EMAIL/SMS 平台专属：租户只见 WEBHOOK + EXT 分组（类型限制后端同样强制）
+            ...(isPlatformAdmin ? [{ label: t('typeEmail'), value: 'EMAIL' }] : []),
             { label: t('typeWebhook'), value: 'WEBHOOK' },
             // 扩展渠道按 schema 分组（IM / PUSH / SMS / MAIL / AUTO / OPS）
             ...extTypeOptions.map((g) => ({ label: g.label, title: g.label, options: g.options })),

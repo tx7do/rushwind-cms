@@ -76,10 +76,26 @@ export default defineNuxtConfig({
         //   - 阿拉伯语必须显式声明 dir: 'rtl'，否则 HTML 方向不会翻转
         // `language` 为 BCP47 语言标签（@nuxtjs/i18n v10 字段名，旧版叫 `iso`），
         // 运行时用它写入 <html lang>，因此必须设置，否则 <html lang> 不会注入。
+        // 语言清单是 vue 端的单一事实源：语言切换菜单运行时读 i18n.locales（见
+        // app/composables/useLocaleOptions.ts），新增语言只需在此登记并补一份
+        // locales/<code>/index.ts。语言码与后端语言字典种子
+        // pkg/constants/default_data.go DefaultLanguages 对齐。
         locales: [
-            {code: 'zh-CN', language: 'zh-CN', name: '中文', file: 'zh-CN/index.ts'},
+            {code: 'zh-CN', language: 'zh-CN', name: '简体中文', file: 'zh-CN/index.ts'},
             {code: 'en-US', language: 'en-US', name: 'English', file: 'en-US/index.ts'},
-            {code: 'ar', language: 'ar', name: 'العربية', file: 'ar/index.ts', dir: 'rtl'},
+            {code: 'zh-TW', language: 'zh-TW', name: '繁體中文', file: 'zh-TW/index.ts'},
+            {code: 'ja-JP', language: 'ja-JP', name: '日本語', file: 'ja-JP/index.ts'},
+            {code: 'ko-KR', language: 'ko-KR', name: '한국어', file: 'ko-KR/index.ts'},
+            {code: 'es-ES', language: 'es-ES', name: 'Español', file: 'es-ES/index.ts'},
+            {code: 'fr-FR', language: 'fr-FR', name: 'Français', file: 'fr-FR/index.ts'},
+            {code: 'ar-SA', language: 'ar-SA', name: 'العربية', file: 'ar-SA/index.ts', dir: 'rtl'},
+            {code: 'de-DE', language: 'de-DE', name: 'Deutsch', file: 'de-DE/index.ts'},
+            {code: 'pt-BR', language: 'pt-BR', name: 'Português', file: 'pt-BR/index.ts'},
+            {code: 'ru-RU', language: 'ru-RU', name: 'Русский', file: 'ru-RU/index.ts'},
+            {code: 'vi-VN', language: 'vi-VN', name: 'Tiếng Việt', file: 'vi-VN/index.ts'},
+            {code: 'th-TH', language: 'th-TH', name: 'ไทย', file: 'th-TH/index.ts'},
+            {code: 'id-ID', language: 'id-ID', name: 'Bahasa Indonesia', file: 'id-ID/index.ts'},
+            {code: 'ar', language: 'ar', name: 'العربية (ar)', file: 'ar/index.ts', dir: 'rtl'},
         ],
         defaultLocale: 'zh-CN',
         strategy: 'prefix',

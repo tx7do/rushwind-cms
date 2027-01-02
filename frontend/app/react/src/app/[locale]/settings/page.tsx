@@ -9,7 +9,7 @@ import SettingRow from '@/components/ui/setting-row';
 import XIcon from '@/plugins/xicon';
 
 import {usePreferences} from '@/core/preferences';
-import {useApiError, useI18n} from '@/i18n';
+import {useApiError, useI18n, locales, localeNativeNames} from '@/i18n';
 import type {ThemeModeType, SupportedLanguagesType} from '@/core/preferences';
 import {requestApi} from '@/core/transport/rest/request-api';
 import {encryptByAES} from '@/utils';
@@ -102,7 +102,8 @@ export default function SettingsPage() {
             setOldPassword('');
             setNewPassword('');
             setConfirmPassword('');
-        } catch (e: any) {
+        } catch (e: unknown) {
+            console.error('change password failed:', e);
             setPwdError(resolveApiError(e));
         } finally {
             setPwdLoading(false);
@@ -121,10 +122,9 @@ export default function SettingsPage() {
         {value: 'auto' as ThemeModeType, label: t('preference.theme_auto')},
     ], [t]);
 
-    const languageOptions = useMemo(() => [
-        {value: 'zh-CN' as SupportedLanguagesType, label: t('preference.language_chinese')},
-        {value: 'en-US' as SupportedLanguagesType, label: t('preference.language_english')},
-    ], [t]);
+    // 语言选项：名称键 → settings.preference.*（值为语言原生名，各语言包一致）
+    const languageOptions = useMemo(() =>
+        locales.map(value => ({value, label: localeNativeNames[value]})), []);
 
     const handleThemeChange = (mode: ThemeModeType) => {
         setThemeMode(mode);
@@ -139,7 +139,7 @@ export default function SettingsPage() {
 
     return (
         <div className="w-full py-8 max-md:py-4">
-            <div className="w-full max-w-[1200px] mx-auto grid grid-cols-[220px_1fr_280px] gap-6 px-8 max-md:grid-cols-1 max-md:px-4">
+            <div className="w-full max-w-[1200px] mx-auto grid grid-cols-[220px_1fr_280px] gap-6 px-8 max-xl:grid-cols-[200px_1fr] max-md:grid-cols-1 max-md:px-4">
                 {/* 左侧导航 */}
                 <aside className="max-md:hidden">
                     <nav className="space-y-1">

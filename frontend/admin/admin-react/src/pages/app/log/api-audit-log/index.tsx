@@ -12,7 +12,6 @@ import { TABLE, METHOD_LIST } from '@/config/constants';
 import { fetchListApiAuditLogs } from '@/api/hooks/api-audit-log';
 import { exportAuditLogsServer } from '@/api/hooks/audit-export';
 import { exportAuditLogs, type AuditExportFormat } from '@/utils/csv';
-import { useProTableScrollY } from '@/hooks/useProTableScrollY';
 import ContentContainer from '@/layouts/components/PageContainer/ContentContainer';
 import ApiAuditLogDetailDrawer from './DetailDrawer';
 import { searchOptionRender } from '@/components/common/searchSubmitter';
@@ -45,6 +44,24 @@ function successToName(t: (key: string) => string, success: boolean | undefined,
 }
 
 /**
+ * 来源端标签颜色
+ */
+function sourceToColor(source: string | undefined): string {
+  if (source === 'admin') return 'blue';
+  if (source === 'app') return 'green';
+  return 'default';
+}
+
+/**
+ * 来源端显示文本
+ */
+function sourceToName(t: (key: string) => string, source: string | undefined): string {
+  if (source === 'admin') return t('source.admin');
+  if (source === 'app') return t('source.app');
+  return source || '-';
+}
+
+/**
  * API审计日志页面
  */
 const ApiAuditLog = () => {
@@ -53,11 +70,8 @@ const ApiAuditLog = () => {
   // 详情抽屉当前行（只读，行数据自足不回源 Get）
   const [detailRecord, setDetailRecord] = useState<ApiAuditLog | null>(null);
   // 最近一次列表查询参数：导出 CSV 时沿用当前搜索/排序条件
-  const latestParamsRef = useRef<Record<string, any>>({});
+  const latestParamsRef = useRef<Record<string, unknown>>({});
   const { message } = App.useApp();
-
-  const containerRef = useRef<HTMLDivElement>(null);
-  const tableScrollY = useProTableScrollY(containerRef);
 
   const columns: ProColumns<ApiAuditLog>[] = [
     {
@@ -158,6 +172,25 @@ const ApiAuditLog = () => {
       width: 120,
     },
     {
+      title: t('source'),
+      dataIndex: 'source',
+      width: 100,
+      valueType: 'select',
+      fieldProps: {
+        placeholder: t('sourcePlaceholder'),
+        options: [
+          { label: t('source.admin'), value: 'admin' },
+          { label: t('source.app'), value: 'app' },
+        ],
+      },
+      render: (_, record) =>
+        record.source ? (
+          <Tag color={sourceToColor(record.source)}>{sourceToName(t, record.source)}</Tag>
+        ) : (
+          '-'
+        ),
+    },
+    {
       title: t('httpMethod'),
       dataIndex: 'httpMethod',
       width: 100,
@@ -198,7 +231,7 @@ const ApiAuditLog = () => {
       width: 180,
       hideInSearch: true,
       render: (_, record) => {
-        const info = record.deviceInfo as any;
+        const info = record.deviceInfo as { osName?: string; browserName?: string } | undefined;
         if (!info) return '-';
         return `${info.osName || ''} ${info.browserName || ''}`.trim() || '-';
       },
@@ -209,7 +242,7 @@ const ApiAuditLog = () => {
       width: 150,
       hideInSearch: true,
       render: (_, record) => {
-        const geo = record.geoLocation as any;
+        const geo = record.geoLocation as { province?: string; city?: string } | undefined;
         if (!geo) return '-';
         return `${geo.province || ''} ${geo.city || ''}`.trim() || '-';
       },
@@ -223,6 +256,7 @@ const ApiAuditLog = () => {
       title: t('action'),
       valueType: 'option',
       width: 110,
+      fixed: 'right',
       render: (_, record) => (
         <TableActions
           record={record}
@@ -258,9 +292,9 @@ const ApiAuditLog = () => {
         }),
       );
       message.success(t('exportServerSuccess'));
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error('server-side audit export failed', error);
-      message.error(error?.message || t('exportServerFailed'));
+      message.error((error instanceof Error ? error.message : '') || t('exportServerFailed'));
     }
   };
 
@@ -278,14 +312,15 @@ const ApiAuditLog = () => {
         columns: exportColumns,
         params: latestParamsRef.current,
       }, format);
-    } catch (error: any) {
-      message.error(error?.message || 'Export failed');
+    } catch (error: unknown) {
+      console.error('audit export failed', error);
+      message.error((error instanceof Error ? error.message : '') || 'Export failed');
     }
   };
   return (
     <>
       <ContentContainer heightMode="fixed" padding="16px" bottomMargin={0}>
-        <div ref={containerRef} className="page-container-content">
+        <div className="page-container-content flex flex-col">
           <ListTable<ApiAuditLog>
             actionRef={actionRef}
             columns={columns}
@@ -360,8 +395,7 @@ const ApiAuditLog = () => {
             bordered
             cardBordered={false}
             scroll={{
-              y: tableScrollY,
-              x: 1400,
+              x: 1500,
             }}
           />
         </div>

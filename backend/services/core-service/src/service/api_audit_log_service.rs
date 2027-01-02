@@ -15,6 +15,7 @@ fn api_audit_proto(r: store::entities::sys_api_audit_logs::Model) -> auditv1::Ap
         tenant_id: r.tenant_id,
         user_id: r.user_id,
         username: r.username,
+        source: r.source,
         ip_address: r.ip_address,
         referer: r.referer,
         app_version: r.app_version,
@@ -44,6 +45,7 @@ pub async fn insert_api_audit(
         tenant_id: Set(d.tenant_id),
         user_id: Set(d.user_id),
         username: Set(d.username),
+        source: Set(d.source),
         ip_address: Set(d.ip_address),
         referer: Set(d.referer),
         app_version: Set(d.app_version),
@@ -145,6 +147,7 @@ mod tests {
             tenant_id: Some(0),
             user_id: Some(7),
             username: Some("admin".into()),
+            source: Some("admin".into()),
             ip_address: Some("127.0.0.1".into()),
             geo_location: None,
             device_info: None,
@@ -217,6 +220,7 @@ mod tests {
         assert_eq!(item.latency_ms, Some(12));
         assert_eq!(item.status_code, Some(200));
         assert_eq!(item.api_operation.as_deref(), Some("core.task.list"));
+        assert_eq!(item.source.as_deref(), Some("admin"));
         let log = sql_log(&state.db);
         assert_eq!(log.len(), 2);
         assert!(log[0].contains("COUNT(*)"), "{}", log[0]);

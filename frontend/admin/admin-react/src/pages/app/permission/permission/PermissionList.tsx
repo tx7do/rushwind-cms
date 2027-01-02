@@ -3,38 +3,67 @@ import type { ProColumns, ActionType } from '@ant-design/pro-components';
 import TableExportButton from '@/components/common/TableExportButton';
 import TableActions from '@/components/common/TableActions';
 import ListTable from '@/components/common/ListTable';
-import { Button, Tag, App, Empty, Popconfirm } from 'antd';
-import { EditOutlined, DeleteOutlined, PlusOutlined, SyncOutlined } from '@ant-design/icons';
+import { App, Button, Empty, Input, Popconfirm, Select, Tag, Typography } from 'antd';
+import {
+  DeleteOutlined,
+  EditOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+  SearchOutlined,
+  SyncOutlined,
+} from '@ant-design/icons';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 
 import { PaginationQuery } from '@/core';
 import { TABLE } from '@/config/constants';
-import { useProTableScrollY } from '@/hooks/useProTableScrollY';
 import { fetchListPermissions, useDeletePermission, useSyncPermissions } from '@/api/hooks/permission';
 import { getStatusMap, getStatusOptions } from './constants';
 import PermissionDrawer from './PermissionDrawer';
-import { searchOptionRender } from '@/components/common/searchSubmitter';
 import { ColumnSlidersIcon } from '@/components/common/columnSettingIcon';
 
 interface PermissionListProps {
   groupId: string | null;
+  group?: Record<string, unknown> | null;
 }
 
 /**
  * 权限点列表
  */
-const PermissionList: React.FC<PermissionListProps> = ({ groupId }) => {
+const PermissionList: React.FC<PermissionListProps> = ({ groupId, group }) => {
   const { t } = useTranslation('permission');
   const actionRef = useRef<ActionType>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const tableScrollY = useProTableScrollY(containerRef);
   const queryClient = useQueryClient();
   const { message } = App.useApp();
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerMode, setDrawerMode] = useState<'create' | 'edit'>('create');
-  const [editingPermission, setEditingPermission] = useState<any>(null);
+  const [editingPermission, setEditingPermission] = useState<Record<string, unknown> | null>(null);
+
+  // 受控搜索栏（与左侧分组面板保持单行等高齐平）
+  const [searchDraft, setSearchDraft] = useState<{
+    name?: string;
+    code?: string;
+    status?: string;
+  }>({});
+  const [searchParams, setSearchParams] = useState<{
+    name?: string;
+    code?: string;
+    status?: string;
+  }>({});
+
+  const handleSearch = () => {
+    setSearchParams({
+      name: searchDraft.name?.trim() || undefined,
+      code: searchDraft.code?.trim() || undefined,
+      status: searchDraft.status || undefined,
+    });
+  };
+
+  const handleReset = () => {
+    setSearchDraft({});
+    setSearchParams({});
+  };
 
   const statusMap = getStatusMap(t);
 
@@ -64,29 +93,47 @@ const PermissionList: React.FC<PermissionListProps> = ({ groupId }) => {
   });
 
   // 列配置
-  const columns: ProColumns<any>[] = [
+  const columns: ProColumns<Record<string, unknown>>[] = [
     {
       title: t('name'),
       dataIndex: 'name',
-      width: 150,
+      width: 160,
       fixed: 'left',
+      render: (_, record) => <span className="font-medium">{(record.name as string) || '-'}</span>,
     },
     {
       title: t('code'),
       dataIndex: 'code',
-      width: 150,
-      fixed: 'left',
+      width: 210,
+      ellipsis: true,
+      render: (_, record) =>
+        record.code ? (
+          <Typography.Text
+            copyable={{ text: String(record.code) }}
+            className="!mb-0 inline-flex items-center rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-xs text-slate-700 dark:border-[#2a394f] dark:bg-[#131c2e] dark:text-slate-300"
+          >
+            {record.code as string}
+          </Typography.Text>
+        ) : (
+          <span className="text-slate-400">-</span>
+        ),
     },
     {
       title: t('groupName'),
       dataIndex: 'groupName',
-      width: 120,
+      width: 140,
       hideInSearch: true,
+      render: (_, record) =>
+        record.groupName ? (
+          <span className="text-slate-600 dark:text-slate-300">{record.groupName as string}</span>
+        ) : (
+          <span className="text-slate-400">-</span>
+        ),
     },
     {
       title: t('status'),
       dataIndex: 'status',
-      width: 95,
+      width: 90,
       valueType: 'select',
       fieldProps: {
         options: getStatusOptions(t),
@@ -94,13 +141,18 @@ const PermissionList: React.FC<PermissionListProps> = ({ groupId }) => {
       render: (_, record) => {
         const status = record.status as keyof typeof statusMap;
         const config = statusMap[status] || { text: status, color: 'default' };
-        return <Tag color={config.color}>{config.text}</Tag>;
+        return status ? (
+          <Tag color={config.color} style={{ marginInlineEnd: 0 }}>{config.text}</Tag>
+        ) : (
+          <span className="text-slate-400">-</span>
+        );
       },
     },
     {
       title: t('action'),
       valueType: 'option',
-      width: 150,
+      fixed: 'right',
+      width: 140,
       render: (_, record) => (
         <TableActions
           record={record}
@@ -124,7 +176,7 @@ const PermissionList: React.FC<PermissionListProps> = ({ groupId }) => {
                 title: t('deleteConfirmTitle'),
                 description: t('deleteConfirmDesc', { moduleName: t('moduleName') }),
               },
-              onClick: () => record.id && deleteMutation.mutate({ id: record.id }),
+              onClick: () => record.id && deleteMutation.mutate({ id: String(record.id) }),
             },
           ]}
         />
@@ -134,13 +186,75 @@ const PermissionList: React.FC<PermissionListProps> = ({ groupId }) => {
 
   return (
     <>
-      <div ref={containerRef} className="page-container-content" style={{ padding: '0 8px', height: '100%' }}>
+      <div
+        className="page-container-content flex flex-col"
+        style={{ padding: '0 8px', height: '100%', gap: 12 }}
+      >
         {groupId ? (
-          <ListTable<any>
+          <>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                padding: '12px 16px',
+                borderRadius: 10,
+                background: 'var(--ant-color-bg-container)',
+                border: '1px solid var(--ant-color-border-secondary)',
+                flexWrap: 'nowrap',
+                overflow: 'hidden',
+              }}
+            >
+              <Input
+                allowClear
+                placeholder={t('name')}
+                value={searchDraft.name}
+                onChange={(e) => setSearchDraft((s) => ({ ...s, name: e.target.value }))}
+                onPressEnter={handleSearch}
+                style={{ flex: 1, minWidth: 110 }}
+              />
+              <Input
+                allowClear
+                placeholder={t('code')}
+                value={searchDraft.code}
+                onChange={(e) => setSearchDraft((s) => ({ ...s, code: e.target.value }))}
+                onPressEnter={handleSearch}
+                style={{ flex: 1, minWidth: 110 }}
+              />
+              <Select
+                allowClear
+                placeholder={t('status')}
+                options={getStatusOptions(t)}
+                value={searchDraft.status}
+                onChange={(v) => setSearchDraft((s) => ({ ...s, status: v }))}
+                style={{ width: 112, flexShrink: 0 }}
+              />
+              <Button type="primary" icon={<SearchOutlined />} onClick={handleSearch}>
+                {t('common:button.search', { defaultValue: '搜索' })}
+              </Button>
+              <Button icon={<ReloadOutlined />} onClick={handleReset}>
+                {t('common:button.reset')}
+              </Button>
+            </div>
+
+            <ListTable<Record<string, unknown>>
             actionRef={actionRef}
             columns={columns}
-            headerTitle={false}
-            params={{ groupId }}
+            headerTitle={
+              group ? (
+                <span className="inline-flex items-center gap-2 text-sm font-medium">
+                  <span>{group.name as string}</span>
+                  {typeof group.module === 'string' && group.module && (
+                    <span className="inline-flex items-center rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] font-normal text-slate-600 dark:border-[#2a394f] dark:bg-[#131c2e] dark:text-slate-400">
+                      {group.module}
+                    </span>
+                  )}
+                </span>
+              ) : (
+                false
+              )
+            }
+            params={{ groupId, ...searchParams }}
             request={async (params) => {
               const query = new PaginationQuery({
                 paging: {
@@ -164,13 +278,9 @@ const PermissionList: React.FC<PermissionListProps> = ({ groupId }) => {
                 total: Number(response.total ?? 0),
                 success: true,
               };
-            
-}}
-            rowKey="id"
-            search={{ optionRender: searchOptionRender,
-              labelWidth: 'auto',
-              defaultCollapsed: true,
             }}
+            rowKey="id"
+            search={false}
             pagination={{
               defaultPageSize: TABLE.DEFAULT_PAGE_SIZE,
               showSizeChanger: true,
@@ -192,8 +302,7 @@ const PermissionList: React.FC<PermissionListProps> = ({ groupId }) => {
               </Popconfirm>,
               <Button
                 key="create"
-                color="primary"
-                variant="outlined"
+                type="primary"
                 icon={<PlusOutlined />}
                 onClick={() => {
                   setEditingPermission(null);
@@ -211,12 +320,21 @@ const PermissionList: React.FC<PermissionListProps> = ({ groupId }) => {
               reload: true,
             }}
             size="small"
-            bordered
             cardBordered={false}
-            scroll={{ y: tableScrollY }}
           />
+          </>
         ) : (
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%' }}>
+          <div
+            style={{
+              flex: 1,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              borderRadius: 10,
+              background: 'var(--ant-color-bg-container)',
+              border: '1px solid var(--ant-color-border-secondary)',
+            }}
+          >
             <Empty description={t('selectGroupFirst')} />
           </div>
         )}
@@ -226,7 +344,7 @@ const PermissionList: React.FC<PermissionListProps> = ({ groupId }) => {
         open={drawerOpen}
         mode={drawerMode}
         data={editingPermission}
-        groupId={groupId!}
+        groupId={groupId ?? ''}
         onClose={() => {
           setDrawerOpen(false);
           setEditingPermission(null);

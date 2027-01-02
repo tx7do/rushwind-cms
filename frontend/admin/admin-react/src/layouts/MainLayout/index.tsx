@@ -9,6 +9,7 @@ import SiderMenu from './components/SiderMenu';
 import TabsBar from './components/TabsBar';
 import AppFooter from './components/Footer';
 import { LockScreen } from './components/LockScreen';
+import { CheckUpdates } from './components/CheckUpdates';
 import { PageContainer } from '@/layouts/components/PageContainer';
 
 // Hooks
@@ -30,6 +31,8 @@ import type { AppRouteObject } from '@/core/router/types';
 interface LayoutRouteHandle {
   title?: string;
   icon?: string;
+  activeMenu?: string;
+  activePath?: string;
 }
 
 interface LayoutRouteMatch {
@@ -60,38 +63,26 @@ export const MainLayout = ({ routes: dynamicRoutes }: MainLayoutProps) => {
 
   // Theme
   const themeConfig = useThemeConfig();
-  const [isDark, setIsDark] = useState(() => {
-    const { theme } = preferences;
-    if (theme.mode === 'dark') return true;
-    if (theme.mode === 'light') return false;
-    return window.matchMedia('(prefers-color-scheme: dark)').matches;
-  });
+  const [systemDark, setSystemDark] = useState(
+    () => window.matchMedia('(prefers-color-scheme: dark)').matches,
+  );
+  const isDark =
+    preferences.theme.mode === 'dark'
+      ? true
+      : preferences.theme.mode === 'light'
+        ? false
+        : systemDark;
 
   // 监听系统主题变化
   useEffect(() => {
     const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
-    const handler = () => {
-      const { theme } = preferences;
-      if (theme.mode === 'auto') {
-        setIsDark(mediaQuery.matches);
-      }
-    };
+    const handler = () => setSystemDark(mediaQuery.matches);
     mediaQuery.addEventListener('change', handler);
     return () => mediaQuery.removeEventListener('change', handler);
-  }, [preferences.theme.mode]);
-
-  // 监听偏好设置变化
-  useEffect(() => {
-    const { theme } = preferences;
-    if (theme.mode === 'dark') setIsDark(true);
-    else if (theme.mode === 'light') setIsDark(false);
-    else setIsDark(window.matchMedia('(prefers-color-scheme: dark)').matches);
-  }, [preferences.theme.mode]);
+  }, []);
 
   // 布局状态
   const {
-    collapsed: _collapsed,
-    setCollapsed: _setCollapsed,
     isMobile,
     setIsMobile,
     openKeys,
@@ -110,7 +101,8 @@ export const MainLayout = ({ routes: dynamicRoutes }: MainLayoutProps) => {
   // 菜单数据：mountedRoutes 取自 AccessibleRoutesContext（实际挂载的路由树）——
   // 后端模式下侧栏必须镜像后端下发路由，回退静态全量表会造成未授权菜单可见、点击 404
   const permissions = useMemo(() => getAllPermissions(), [getAllPermissions]);
-  const mountedRoutes = dynamicRoutes ?? useContext(AccessibleRoutesContext) ?? undefined;
+  const accessibleRoutes = useContext(AccessibleRoutesContext);
+  const mountedRoutes = dynamicRoutes ?? accessibleRoutes ?? undefined;
   const menuData = useMenuData({
     staticRoutes: allRoutes,
     dynamicRoutes: mountedRoutes,
@@ -153,15 +145,55 @@ export const MainLayout = ({ routes: dynamicRoutes }: MainLayoutProps) => {
     return () => window.removeEventListener('resize', checkMobile);
   }, [setIsMobile, setPreferences]);
 
-  // 根据当前路径计算选中的菜单项
+  // 解析当前应高亮/展开的菜单路径：
+  // 1) 优先取路由 handle.activeMenu / activePath（对齐 go-wind-admin）
+  // 2) 未显式配置时，若当前路径是 hideInMenu 子页（如 /content/posts/edit/12），
+  //    按菜单叶子节点最长前缀回退到父列表项（/content/posts），避免左侧菜单自动折叠。
+  const activeMenuPath = useMemo(() => {
+    for (let i = matches.length - 1; i >= 0; i--) {
+      const handle = matches[i]?.handle;
+      if (handle?.activeMenu) return handle.activeMenu;
+      if (handle?.activePath) return handle.activePath;
+    }
+
+    type MenuNode = { path?: string; key?: string; children?: MenuNode[] };
+    const collectPaths = (items: MenuNode[], parentPath = ''): string[] => {
+      const out: string[] = [];
+      for (const item of items) {
+        const itemPath = item.path?.startsWith('/')
+          ? item.path
+          : `${parentPath}/${item.path ?? ''}`.replace(/\/+/g, '/');
+        if (itemPath && itemPath !== '/') {
+          out.push(itemPath);
+        }
+        if (item.children && item.children.length > 0) {
+          out.push(...collectPaths(item.children, itemPath));
+        }
+      }
+      return out;
+    };
+
+    const allPaths = collectPaths(menuData as MenuNode[]);
+    const current = location.pathname;
+    if (allPaths.includes(current)) {
+      return current;
+    }
+    const bestPrefix = allPaths
+      .filter((p) => current.startsWith(`${p}/`))
+      .sort((a, b) => b.length - a.length)[0];
+    return bestPrefix || current;
+  }, [matches, menuData, location.pathname]);
+
+  // 根据当前路径（或回退后的菜单项）计算选中的菜单项
   const selectedKeys = useMemo(() => {
-    return [location.pathname];
-  }, [location.pathname]);
+    return [activeMenuPath];
+  }, [activeMenuPath]);
 
   // 根据当前路径和菜单数据计算应该展开的菜单项
   useEffect(() => {
+    type MenuNode = { path?: string; key?: string; children?: MenuNode[] };
     const calculateOpenKeys = (
-      menuItems: any[],
+      menuItems: MenuNode[],
       targetPath: string,
       parentKeys: string[] = [],
       parentPath: string = '',
@@ -190,7 +222,7 @@ export const MainLayout = ({ routes: dynamicRoutes }: MainLayoutProps) => {
           }
           // 如果子项中直接匹配到目标路径，也要展开当前项
           if (
-            item.children.some((child: any) => {
+            item.children.some((child: MenuNode) => {
               const childPath = child.path?.startsWith('/')
                 ? child.path
                 : `${itemPath}/${child.path}`.replace(/\/+/g, '/');
@@ -204,9 +236,11 @@ export const MainLayout = ({ routes: dynamicRoutes }: MainLayoutProps) => {
       return [];
     };
 
-    const openKeys = calculateOpenKeys(menuData, location.pathname);
-    setOpenKeys(openKeys);
-  }, [location.pathname, menuData, setOpenKeys]);
+    const nextOpenKeys = calculateOpenKeys(menuData as MenuNode[], activeMenuPath);
+    if (nextOpenKeys.length > 0) {
+      setOpenKeys(nextOpenKeys);
+    }
+  }, [activeMenuPath, menuData, setOpenKeys]);
 
   // 顶栏右侧
   const headerContentRender = useCallback(() => {
@@ -259,7 +293,7 @@ export const MainLayout = ({ routes: dynamicRoutes }: MainLayoutProps) => {
         }}
       />
     );
-  }, [userInfo, sidebarHidden, isFullscreen, logout, isDark, setPreferences, triggerPageRefresh, preferences.widget, menuData]);
+  }, [userInfo, sidebarHidden, setSidebarHidden, isFullscreen, logout, isDark, setPreferences, triggerPageRefresh, preferences.widget, menuData]);
 
   // 主题切换
   useCallback(() => {
@@ -276,6 +310,8 @@ export const MainLayout = ({ routes: dynamicRoutes }: MainLayoutProps) => {
           height: '100vh',
           display: 'flex',
           background: 'var(--ant-color-bg-layout)',
+          // 给 expandOnHover 的绝对定位侧栏提供锚点（否则退到初始包含块）
+          position: 'relative',
         }}
       >
         {/* ===== 左侧：侧边栏 ===== */}
@@ -295,6 +331,13 @@ export const MainLayout = ({ routes: dynamicRoutes }: MainLayoutProps) => {
             display: 'flex',
             flexDirection: 'column',
             overflow: 'hidden',
+            marginLeft:
+              !isMobile &&
+              (preferences.sidebar?.enable ?? true) &&
+              !sidebarHidden &&
+              (preferences.sidebar?.expandOnHover ?? false)
+                ? 48
+                : 0,
           }}
         >
           {/* 顶部栏 */}
@@ -302,7 +345,7 @@ export const MainLayout = ({ routes: dynamicRoutes }: MainLayoutProps) => {
             style={{
               height: 50,
               backgroundColor: 'var(--app-bg-nav, var(--ant-color-bg-container))',
-              borderBottom: '1px solid var(--ant-color-border)',
+              borderBottom: '1px solid var(--ant-color-border-secondary)',
               padding: '0 12px',
               flexShrink: 0,
               zIndex: 100,
@@ -386,6 +429,9 @@ export const MainLayout = ({ routes: dynamicRoutes }: MainLayoutProps) => {
           void logout();
         }}
       />
+
+      {/* 热更新检测：部署新版本后按偏好轮询 BASE_URL 指纹并提示刷新 */}
+      <CheckUpdates />
     </ConfigProvider>
   );
 };

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import React from 'react';
 import { Avatar, Dropdown, Badge, Tooltip, Button, Breadcrumb, Input, Popover, Modal, Empty, Spin, App as AntdApp } from 'antd';
 import type { MenuProps } from 'antd';
@@ -17,9 +17,6 @@ import {
   CheckOutlined,
   CloseOutlined,
 } from '@ant-design/icons';
-import dayjs from 'dayjs';
-import relativeTime from 'dayjs/plugin/relativeTime';
-import 'dayjs/locale/zh-cn';
 import { useMatches, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 
@@ -30,22 +27,28 @@ import { SettingBoltIcon } from '@/components/common/settingBoltIcon';
 import { useI18n } from '@/core/i18n';
 import { usePreferencesStore } from '@/core/preferences/store';
 import type { SupportedLanguagesType } from '@/core/preferences/types/layout';
+import { supportedLocales, localeNativeNames, localeFlags } from '@/locales';
+import {
+  getTelegramAvatarBackground,
+  getUserAvatarInitial,
+  TELEGRAM_AVATAR_TEXT_SHADOW,
+} from '@/utils';
 import { fetchListUserInbox, } from '@/api/hooks/internal-message';
 import { apiClient } from '@/api/client';
 import { useQuery } from '@tanstack/react-query';
 import { PaginationQuery, queryClient } from '@/core';
 import { globalSSEClient, SSE_EVENT } from '@/core/transport/sse';
 import { useLockStore } from '@/stores';
+import { fromNowLocalized } from '@/utils/date';
 import { LockScreenModal } from './LockScreenModal';
-
-dayjs.extend(relativeTime);
 
 /**
  * 全屏按钮的四角括号图标（vben 同款 lucide Maximize/Minimize 内联复刻）。
  * antd 图标集里没有这个括号造型（FullscreenOutlined 是四角向外箭头）；
  * stroke 系图形必须显式 fill="none"，否则继承 antd 的 fill: currentColor 会糊成色块。
+ * 导出供 TabsBar 的更多菜单/最大化按钮复用（与顶栏统一括号风格）。
  */
-const MaximizeBracketsIcon = () => (
+export const MaximizeBracketsIcon = () => (
   <svg
     viewBox="0 0 24 24"
     width="1em"
@@ -64,7 +67,7 @@ const MaximizeBracketsIcon = () => (
   </svg>
 );
 
-const MinimizeBracketsIcon = () => (
+export const MinimizeBracketsIcon = () => (
   <svg
     viewBox="0 0 24 24"
     width="1em"
@@ -129,6 +132,7 @@ const SearchRow = ({
   onMouseEnter,
   onClick,
   onRemove,
+  removeLabel,
 }: {
   iconNode?: React.ReactNode;
   title: string;
@@ -136,11 +140,20 @@ const SearchRow = ({
   onMouseEnter: () => void;
   onClick: () => void;
   onRemove?: () => void;
+  removeLabel?: string;
 }) => (
   <div
     className="semantic-search-item"
+    role="button"
+    tabIndex={0}
     onMouseEnter={onMouseEnter}
     onClick={onClick}
+    onKeyDown={(e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        onClick();
+      }
+    }}
     style={{
       display: 'flex',
       alignItems: 'center',
@@ -177,12 +190,17 @@ const SearchRow = ({
       {title}
     </span>
     {onRemove && (
-      <span
-        role="button"
-        tabIndex={-1}
+      <button
+        type="button"
+        aria-label={removeLabel || 'Remove'}
         onClick={(e) => {
           e.stopPropagation();
           onRemove();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.stopPropagation();
+          }
         }}
         style={{
           display: 'inline-flex',
@@ -190,7 +208,10 @@ const SearchRow = ({
           fontSize: 11,
           lineHeight: 1,
           borderRadius: 4,
+          border: 'none',
+          cursor: 'pointer',
           color: active ? 'var(--ant-color-white)' : 'var(--ant-color-text-secondary)',
+          backgroundColor: 'transparent',
         }}
         onMouseEnter={(e) => {
           e.currentTarget.style.backgroundColor = active
@@ -202,18 +223,13 @@ const SearchRow = ({
         }}
       >
         <CloseOutlined />
-      </span>
+      </button>
     )}
   </div>
 );
 
 /** 通知列表的相对时间（如"5 分钟前"）；跟随界面语言 */
-const fromNow = (value?: string, locale?: string): string => {
-  if (!value) return '-';
-  const d = dayjs(value);
-  if (!d.isValid()) return '-';
-  return locale?.startsWith('zh') ? d.locale('zh-cn').fromNow() : d.fromNow();
-};
+const fromNow = (value?: string, locale?: string): string => fromNowLocalized(value, locale);
 
 interface HeaderContentProps {
   userInfo: BasicUserInfo | null;
@@ -226,7 +242,13 @@ interface HeaderContentProps {
   isDark: boolean;
   onToggleTheme: (event?: React.MouseEvent<HTMLElement>) => void;
   onOpenSettings: () => void;
-  menuData: any[];
+  menuData: Array<{
+    path?: string;
+    name?: string;
+    label?: string;
+    icon?: unknown;
+    children?: HeaderContentProps['menuData'];
+  }>;
   widgetConfig: {
     fullscreen: boolean;
     globalSearch: boolean;
@@ -277,6 +299,20 @@ export const HeaderContent = ({
 
   // 默认头像（与 ele/vben 三端统一，取 preferences.app.defaultAvatar）
   const defaultAvatar = usePreferencesStore((state) => state.preferences.app.defaultAvatar);
+
+  // 头像渐变首字母兜底（未上传头像时）：与个人中心/用户详情一致
+  const avatarChar = getUserAvatarInitial(
+    userInfo as { nickname?: string; realname?: string; username?: string } | null,
+  );
+  const avatarBg = getTelegramAvatarBackground(userInfo?.id, userInfo?.username || userInfo?.realname);
+  const headerAvatarStyle = !userInfo?.avatar
+    ? {
+        background: avatarBg,
+        color: '#fff',
+        fontWeight: 600,
+        textShadow: TELEGRAM_AVATAR_TEXT_SHADOW,
+      }
+    : undefined;
 
   // 计算面包屑
   const breadcrumbItems = useMemo(() => {
@@ -344,7 +380,6 @@ export const HeaderContent = ({
     navigate,
     t,
     tRoutes,
-    i18n.language,
     breadcrumbPreferences?.showIcon,
     breadcrumbPreferences?.showHome,
   ]);
@@ -409,21 +444,13 @@ export const HeaderContent = ({
     setPreferences({ app: { locale: newLocale } });
   };
 
-  // 语言菜单
-  const languageMenuItems: MenuProps['items'] = [
-    {
-      key: 'zh-CN',
-      label: '简体中文',
-      icon: <span style={{ fontSize: 16 }}>🇨🇳</span>,
-      onClick: () => toggleLocale('zh-CN'),
-    },
-    {
-      key: 'en-US',
-      label: 'English',
-      icon: <span style={{ fontSize: 16 }}>🇺🇸</span>,
-      onClick: () => toggleLocale('en-US'),
-    },
-  ];
+  // 语言菜单（原生名 + 旗帜；列表来自 @/locales 单一事实源）
+  const languageMenuItems: MenuProps['items'] = supportedLocales.map((lng) => ({
+    key: lng,
+    label: localeNativeNames[lng],
+    ...(localeFlags[lng] ? { icon: <span style={{ fontSize: 16 }}>{localeFlags[lng]}</span> } : {}),
+    onClick: () => toggleLocale(lng),
+  }));
 
   // ===== 用户下拉菜单 =====
   // 条目口径三端统一（头部卡 / 个人中心 / 收件箱 / 锁定屏幕 / 退出登录），
@@ -505,8 +532,11 @@ export const HeaderContent = ({
     onClick: () => setLogoutConfirmOpen(true),
   });
 
-  // 通用按钮样式
+  // 通用图标按钮样式：统一 32×32 热区与 8px 圆角，与 32px 搜索胶囊/租户切换器齐平（docs/design-language.md §2.6）
   const btnStyle: React.CSSProperties = {
+    width: 32,
+    height: 32,
+    borderRadius: 8,
     color: 'var(--ant-color-text-secondary)',
     display: 'flex',
     alignItems: 'center',
@@ -614,7 +644,7 @@ export const HeaderContent = ({
                 padding: '0 8px',
                 borderRadius: 10,
                 color: 'var(--gowind-primary-text)',
-                background: 'rgba(0, 107, 230, 0.12)',
+                background: 'var(--ant-color-primary-bg)',
               }}
             >
               {tInbox('unreadCount', { count: unreadCount })}
@@ -628,6 +658,7 @@ export const HeaderContent = ({
           loading={markAllReadLoading}
           disabled={unreadCount <= 0}
           onClick={markAllRead}
+          style={unreadCount > 0 ? { color: 'var(--gowind-primary-text)' } : undefined}
         >
           {tInbox('markAllRead')}
         </Button>
@@ -643,13 +674,15 @@ export const HeaderContent = ({
                 .replace(/\s+/g, ' ')
                 .trim()
                 .slice(0, 46);
+              const timeText = fromNow(item.createdAt, appLocale);
+              const hasTime = !!timeText && timeText !== '-';
               return (
                 <div
                   key={item.id ?? index}
                   className="notification-item"
                   style={{
                     display: 'flex',
-                    alignItems: 'center',
+                    alignItems: 'flex-start',
                     padding: '9px 8px',
                     borderRadius: 8,
                     cursor: 'pointer',
@@ -664,7 +697,7 @@ export const HeaderContent = ({
                       height: 6,
                       borderRadius: '50%',
                       flexShrink: 0,
-                      marginTop: 6,
+                      marginTop: 7,
                       background: unread ? 'var(--ant-color-primary)' : 'transparent',
                     }}
                   />
@@ -698,15 +731,18 @@ export const HeaderContent = ({
                       </div>
                     )}
                   </div>
-                  <span
-                    style={{
-                      fontSize: 12,
-                      color: 'var(--ant-color-text-secondary)',
-                      flexShrink: 0,
-                    }}
-                  >
-                    {fromNow(item.createdAt, appLocale)}
-                  </span>
+                  {hasTime && (
+                    <span
+                      style={{
+                        fontSize: 12,
+                        color: 'var(--ant-color-text-secondary)',
+                        flexShrink: 0,
+                        marginTop: 1,
+                      }}
+                    >
+                      {timeText}
+                    </span>
+                  )}
                 </div>
               );
             })}
@@ -724,11 +760,17 @@ export const HeaderContent = ({
         style={{
           borderTop: '1px solid var(--ant-color-border)',
           textAlign: 'center',
-          padding: '8px 0 0',
+          padding: '6px 0 0',
           marginTop: 4,
         }}
       >
-        <Button type="link" size="small" onClick={() => navigate('/internal-message/inbox')}>
+        <Button
+          type="text"
+          size="small"
+          block
+          style={{ color: 'var(--gowind-primary-text)', height: 32, borderRadius: 6 }}
+          onClick={() => navigate('/internal-message/inbox')}
+        >
           {tInbox('goToInbox')}
         </Button>
       </div>
@@ -739,10 +781,20 @@ export const HeaderContent = ({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(-1);
-  const [searchHistory, setSearchHistory] = useState<{title: string; path: string; icon?: string}[]>([]);
-
   const SEARCH_HISTORY_KEY = 'menu_search_history';
   const SEARCH_HISTORY_MAX = 5;
+
+  const readSearchHistory = (): {title: string; path: string; icon?: string}[] => {
+    try {
+      const raw = localStorage.getItem(SEARCH_HISTORY_KEY);
+      return raw ? (JSON.parse(raw) as {title: string; path: string; icon?: string}[]) : [];
+    } catch (error) {
+      console.error('load search history failed:', error);
+      return [];
+    }
+  };
+
+  const [searchHistory, setSearchHistory] = useState<{title: string; path: string; icon?: string}[]>(readSearchHistory);
 
   // 菜单标题翻译：与面包屑（tRoutes(title)）同语义——i18next 对 'routes:xxx' /
   // 'menu:xxx' 形态的 key 自动按「命名空间:键」解析，无需剥前缀
@@ -753,7 +805,7 @@ export const HeaderContent = ({
   const searchableMenus = useMemo(() => {
     const excluded = ['/login', '/401', '/403', '/404', '/500'];
     const out: { title: string; path: string; icon?: string }[] = [];
-    const walk = (items: any[]) => {
+    const walk = (items: HeaderContentProps['menuData']) => {
       for (const item of items) {
         if (item.children?.length) {
           walk(item.children);
@@ -820,18 +872,8 @@ export const HeaderContent = ({
     [searchQuery, localResults, semanticResults, searchHistory],
   );
 
-  const loadSearchHistory = () => {
-    try {
-      const raw = localStorage.getItem(SEARCH_HISTORY_KEY);
-      setSearchHistory(raw ? JSON.parse(raw) : []);
-    } catch (error) {
-      console.error('load search history failed:', error);
-      setSearchHistory([]);
-    }
-  };
-
-  useEffect(() => {
-    loadSearchHistory();
+  const loadSearchHistory = useCallback(() => {
+    setSearchHistory(readSearchHistory());
   }, []);
 
   const saveSearchHistory = (list: {title: string; path: string; icon?: string}[]) => {
@@ -887,7 +929,7 @@ export const HeaderContent = ({
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [widgetConfig.globalSearch, shortcutEnabled, searchShortcutEnabled]);
+  }, [widgetConfig.globalSearch, shortcutEnabled, searchShortcutEnabled, loadSearchHistory]);
 
   return (
     <div
@@ -907,8 +949,8 @@ export const HeaderContent = ({
             <Button
               type="text"
               icon={collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
+              aria-label={collapsed ? t('header.expandSidebar') : t('header.collapseSidebar')}
               onClick={onToggleCollapse}
-              size="small"
               style={btnStyle}
             />
           </Tooltip>
@@ -920,8 +962,8 @@ export const HeaderContent = ({
             <Button
               type="text"
               icon={<ReloadOutlined />}
+              aria-label={t('header.refresh')}
               onClick={onRefresh}
-              size="small"
               style={btnStyle}
             />
           </Tooltip>
@@ -931,9 +973,9 @@ export const HeaderContent = ({
         <div
           style={{
             width: 1,
-            height: 20,
-            backgroundColor: 'var(--ant-color-bg-container)',
-            margin: '0 8px',
+            height: 18,
+            backgroundColor: 'var(--ant-color-border-secondary)',
+            margin: '0 6px',
           }}
         />
 
@@ -960,7 +1002,7 @@ export const HeaderContent = ({
                 }
               : undefined
           }
-          items={breadcrumbItems.map((item, _index) => ({
+          items={breadcrumbItems.map((item) => ({
             key: item.key,
             title: item.onClick ? (
               <a
@@ -1174,8 +1216,10 @@ export const HeaderContent = ({
               </div>
             </Modal>
 
-            <div
+            <button
+              type="button"
               className="search-trigger-btn"
+              aria-label={t('header.search')}
               onClick={() => {
                 loadSearchHistory();
                 setActiveIndex(-1);
@@ -1185,18 +1229,23 @@ export const HeaderContent = ({
                 display: 'flex',
                 alignItems: 'center',
                 gap: 8,
-                padding: '6px 12px',
-                borderRadius: 20,
-                backgroundColor: 'var(--ant-color-bg-container)',
-                border: '1px solid var(--ant-color-border)',
+                height: 32,
+                padding: '0 10px 0 12px',
+                borderRadius: 999,
+                backgroundColor: 'var(--ant-color-fill-quaternary)',
+                border: '1px solid var(--ant-color-border-secondary)',
                 cursor: 'pointer',
-                transition: 'all 0.2s',
+                transition: 'background-color 0.2s, border-color 0.2s',
               }}
               onMouseEnter={(e) => {
-                e.currentTarget.style.backgroundColor = 'var(--ant-color-fill-tertiary)';
+                e.currentTarget.style.backgroundColor =
+                  'color-mix(in srgb, var(--app-color-primary, #006be6) 6%, var(--ant-color-bg-container))';
+                e.currentTarget.style.borderColor =
+                  'color-mix(in srgb, var(--app-color-primary, #006be6) 28%, var(--ant-color-border-secondary))';
               }}
               onMouseLeave={(e) => {
-                e.currentTarget.style.backgroundColor = 'var(--ant-color-bg-container)';
+                e.currentTarget.style.backgroundColor = 'var(--ant-color-fill-quaternary)';
+                e.currentTarget.style.borderColor = 'var(--ant-color-border-secondary)';
               }}
             >
               <SearchOutlined
@@ -1206,6 +1255,7 @@ export const HeaderContent = ({
                 }}
               />
               <span
+                className="hidden sm:inline"
                 style={{
                   color: 'var(--ant-color-text-secondary)',
                   fontSize: 13,
@@ -1214,8 +1264,8 @@ export const HeaderContent = ({
                 {t('header.search')}
               </span>
               <kbd
+                className="hidden md:inline-block"
                 style={{
-                  display: 'inline-block',
                   padding: '2px 6px',
                   fontSize: 11,
                   fontFamily: 'monospace',
@@ -1228,7 +1278,7 @@ export const HeaderContent = ({
               >
                 {t('header.searchShortcut')}
               </kbd>
-            </div>
+            </button>
           </>
         )}
 
@@ -1237,8 +1287,8 @@ export const HeaderContent = ({
           <Button
             type="text"
             icon={<SettingBoltIcon />}
+            aria-label={t('header.settings')}
             onClick={onOpenSettings}
-            size="small"
             style={btnStyle}
           />
         </Tooltip>
@@ -1249,8 +1299,8 @@ export const HeaderContent = ({
             <Button
               type="text"
               icon={isDark ? <SunOutlined /> : <MoonOutlined />}
+              aria-label={isDark ? t('header.switchToLight') : t('header.switchToDark')}
               onClick={onToggleTheme}
-              size="small"
               style={btnStyle}
             />
           </Tooltip>
@@ -1260,7 +1310,12 @@ export const HeaderContent = ({
         {widgetConfig.languageToggle && (
           <Dropdown menu={{ items: languageMenuItems }} trigger={['click']} placement="bottomRight">
             <Tooltip title={t('header.switchLanguage')}>
-              <Button type="text" icon={<LanguageTranslateIcon />} size="small" style={btnStyle} />
+              <Button
+                type="text"
+                icon={<LanguageTranslateIcon />}
+                aria-label={t('header.switchLanguage')}
+                style={btnStyle}
+              />
             </Tooltip>
           </Dropdown>
         )}
@@ -1271,8 +1326,8 @@ export const HeaderContent = ({
             <Button
               type="text"
               icon={isFullscreen ? <MinimizeBracketsIcon /> : <MaximizeBracketsIcon />}
+              aria-label={isFullscreen ? t('header.exitFullscreen') : t('header.fullscreen')}
               onClick={onToggleFullscreen}
-              size="small"
               style={btnStyle}
             />
           </Tooltip>
@@ -1284,14 +1339,14 @@ export const HeaderContent = ({
             content={inboxContent}
             trigger="click"
             placement="bottomRight"
-            styles={{ body: { padding: '10px 10px 6px' } } as any}
+            styles={{ content: { padding: '10px 10px 6px' } }}
           >
-            <Badge count={unreadCount} size="small" offset={[0, 4]}>
+            <Badge count={unreadCount} size="small" offset={[-4, 4]}>
               <Tooltip title={t('header.notification')}>
                 <Button
                   type="text"
                   icon={<BellOutlined />}
-                  size="small"
+                  aria-label={t('header.notification')}
                   style={btnStyle}
                   className="header-bell-btn"
                 />
@@ -1330,11 +1385,21 @@ export const HeaderContent = ({
                 }}
               >
                 <span style={{ position: 'relative', display: 'inline-flex', flexShrink: 0 }}>
-                  <Avatar src={userInfo?.avatar || defaultAvatar || undefined} icon={<UserOutlined />} size={48} />
+                  <Avatar
+                    src={userInfo?.avatar || undefined}
+                    size={48}
+                    style={
+                      headerAvatarStyle
+                        ? { ...headerAvatarStyle, fontSize: 20 }
+                        : undefined
+                    }
+                  >
+                    {!userInfo?.avatar && avatarChar}
+                  </Avatar>
                   <span
                     style={{
                       position: 'absolute',
-                      right: 1,
+                      insetInlineEnd: 1,
                       bottom: 2,
                       width: 10,
                       height: 10,
@@ -1376,7 +1441,10 @@ export const HeaderContent = ({
             </div>
           )}
         >
-          <div
+          <button
+            type="button"
+            className="focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
+            aria-label={userInfo?.realname || userInfo?.username || t('header.guest')}
             style={{
               display: 'flex',
               alignItems: 'center',
@@ -1385,16 +1453,29 @@ export const HeaderContent = ({
               borderRadius: 6,
               padding: '2px 8px',
               marginLeft: 4,
+              border: 'none',
+              background: 'transparent',
+              outline: 'none',
               transition: 'background-color 0.2s',
             }}
             onMouseEnter={(e) => {
-              e.currentTarget.style.backgroundColor = 'var(--ant-color-bg-container)';
+              e.currentTarget.style.backgroundColor = 'var(--ant-color-fill-tertiary)';
             }}
             onMouseLeave={(e) => {
               e.currentTarget.style.backgroundColor = 'transparent';
             }}
           >
-            <Avatar src={userInfo?.avatar || defaultAvatar || undefined} icon={<UserOutlined />} size="small" />
+            <Avatar
+              src={userInfo?.avatar || undefined}
+              size="small"
+              style={
+                headerAvatarStyle
+                  ? { ...headerAvatarStyle, fontSize: 12 }
+                  : undefined
+              }
+            >
+              {!userInfo?.avatar && avatarChar}
+            </Avatar>
             <span
               className="hidden md:inline"
               style={{
@@ -1409,7 +1490,7 @@ export const HeaderContent = ({
             >
               {userInfo?.realname || userInfo?.username || t('header.guest')}
             </span>
-          </div>
+          </button>
         </Dropdown>
 
         <LockScreenModal

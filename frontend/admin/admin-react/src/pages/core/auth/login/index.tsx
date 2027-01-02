@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Form, Input, Button, Checkbox, App } from 'antd';
+import { Form, Input, Button, Checkbox, App, Segmented, type InputRef } from 'antd';
 import {
+  ApartmentOutlined,
   UserOutlined,
   LockOutlined,
   SafetyOutlined,
   TeamOutlined,
+  WarningOutlined,
 } from '@ant-design/icons';
 import { useAuthStore } from '@/stores';
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
@@ -20,7 +22,7 @@ import { apiClient } from '@/api/client';
  */
 const CaptchaField: React.FC<{
   value?: string;
-  onChange?: (...event: any[]) => void;
+  onChange?: React.ChangeEventHandler<HTMLInputElement>;
   label?: string;
   placeholder?: string;
   imageEl?: React.ReactNode;
@@ -44,6 +46,24 @@ const Login: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { message } = App.useApp();
+  const [form] = Form.useForm();
+  // 登录模式：默认平台登录（避免选填租户框干扰心智与浏览器自动填充）
+  const [loginMode, setLoginMode] = useState<'platform' | 'tenant'>('platform');
+  const usernameRef = useRef<InputRef>(null);
+  const tenantRef = useRef<InputRef>(null);
+
+  // 大写锁定开启提示（a11y：密码输入时避免大小写误输）
+  const [capsLockOn, setCapsLockOn] = useState(false);
+  const handlePasswordKeyEvent = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (typeof e.getModifierState === 'function') {
+      setCapsLockOn(e.getModifierState('CapsLock'));
+    }
+  };
+
+  // 首屏自动聚焦用户名输入框
+  useEffect(() => {
+    usernameRef.current?.focus();
+  }, []);
 
   // 验证码状态
   const [captchaId, setCaptchaId] = useState<string>('');
@@ -83,7 +103,8 @@ const Login: React.FC = () => {
       const resp = await fetchGenerateCaptcha();
       setCaptchaId(resp.captchaId ?? '');
       setCaptchaImage(resp.imageBase64 ?? '');
-    } catch {
+    } catch (error) {
+      console.error('Failed to refresh captcha:', error);
       // 验证码获取失败不阻断页面，登录时会再次校验
     } finally {
       setCaptchaLoading(false);
@@ -106,7 +127,8 @@ const Login: React.FC = () => {
         if (cancelled) return;
         setCaptchaId(resp.captchaId ?? '');
         setCaptchaImage(resp.imageBase64 ?? '');
-      } catch {
+      } catch (error) {
+        console.error('Failed to load captcha:', error);
         // 验证码获取失败不阻断页面，登录时会再次校验
       } finally {
         if (!cancelled) setCaptchaLoading(false);
@@ -173,6 +195,17 @@ const Login: React.FC = () => {
     }
   };
 
+  const handleModeChange = (mode: 'platform' | 'tenant') => {
+    setLoginMode(mode);
+    if (mode === 'platform') {
+      form.setFieldValue('tenant_code', undefined);
+      setTenantBranding(null);
+      requestAnimationFrame(() => usernameRef.current?.focus());
+    } else {
+      requestAnimationFrame(() => tenantRef.current?.focus());
+    }
+  };
+
   const handleSubmit = async (values: {
     username: string;
     password: string;
@@ -196,7 +229,7 @@ const Login: React.FC = () => {
         {
           username: values.username,
           password: values.password,
-          tenant_code: values.tenant_code,
+          tenant_code: loginMode === 'tenant' ? values.tenant_code?.trim() : undefined,
           grant_type: 'password',
         },
         // onSuccess：store 检测到回调即跳过默认的 window.location.href 整页跳转，
@@ -215,9 +248,10 @@ const Login: React.FC = () => {
       );
 
       message.success(t('loginSuccess'));
-    } catch (error: any) {
+    } catch (error: unknown) {
+      const err = error as { reason?: string; message?: string };
       // 渐进式验证码：CAPTCHA_REQUIRED 点亮输入与图片；已处于要求态的失败刷新图片。
-      if (error?.reason === 'CAPTCHA_REQUIRED') {
+      if (err?.reason === 'CAPTCHA_REQUIRED') {
         if (!captchaRequired) {
           setCaptchaRequired(true);
           refreshCaptcha();
@@ -228,8 +262,15 @@ const Login: React.FC = () => {
         // 验证码错误/凭据错误等：要求态下的失败刷新图片防试猜
         refreshCaptcha();
       }
-      // 弹出错误提示（与 CRUD 页面统一模式：优先用后端 message，兜底走 i18n）
-      message.error(error?.message || t('loginFailed'));
+      console.error('login failed:', error);
+      const reasonKeyMap: Record<string, string> = {
+        INVALID_PASSWORD: 'invalidPassword',
+        USER_NOT_FOUND: 'userNotFound',
+        USER_FREEZE: 'userFrozen',
+        USER_DISABLED: 'userDisabled',
+      };
+      const i18nKey = err?.reason ? reasonKeyMap[err.reason] : undefined;
+      message.error(i18nKey ? t(i18nKey) : err?.message || t('loginFailed'));
     }
   };
 
@@ -260,58 +301,90 @@ const Login: React.FC = () => {
   );
 
   return (
-    <div className="w-full max-w-[420px]">
-      {/* 标题（租户白标命中时替换为租户 Logo/名称） */}
-      <div className="mb-11">
-        {tenantBranding ? (
-          <>
-            {tenantBranding.logoUrl && (
-              <img
-                src={tenantBranding.logoUrl}
-                alt={tenantBranding.name}
-                className="h-12 mb-3 object-contain"
-              />
-            )}
-            <h2 className="text-[34px] font-extrabold tracking-[-0.5px] mb-2.5 text-[color:var(--ant-color-text)]">
-              {tenantBranding.name}
-            </h2>
-            <p className="text-[15px] leading-relaxed text-[color:var(--gowind-secondary-text)]">
-              {t('welcomeBack')}
-            </p>
-          </>
-        ) : (
-          <>
-            <h2 className="text-[34px] font-extrabold tracking-[-0.5px] mb-2.5 text-[color:var(--ant-color-text)]">
-              {t('welcomeBack')}
-            </h2>
-            <p className="text-[15px] leading-relaxed text-[color:var(--gowind-secondary-text)]">
-              {t('loginDescription')}
-            </p>
-          </>
-        )}
-      </div>
+    <div className="w-full max-w-[440px]">
+      {/* 登录表单卡片 —— 标题与表单收拢为完整容器，24px 大圆角 + 实底表面色（docs/design-language.md §2.4） */}
+      <div className="login-card rounded-3xl border border-solid border-[color:var(--ant-color-border-secondary)] bg-[color:var(--ant-color-bg-container)] p-8 sm:p-9 shadow-[0_8px_30px_rgba(15,23,42,0.06)] dark:shadow-[0_12px_40px_rgba(0,0,0,0.45)]">
+        {/* 标题（租户白标命中时替换为租户 Logo/名称） */}
+        <div className="mb-6">
+          {tenantBranding ? (
+            <>
+              {tenantBranding.logoUrl && (
+                <img
+                  src={tenantBranding.logoUrl}
+                  alt={tenantBranding.name}
+                  className="h-10 mb-3 object-contain"
+                />
+              )}
+              <h2 className="text-[28px] font-bold tracking-[-0.4px] mb-1.5 text-[color:var(--ant-color-text)]">
+                {tenantBranding.name}
+              </h2>
+              <p className="text-[14px] leading-relaxed text-[color:var(--gowind-secondary-text)]">
+                {t('welcomeBack')}
+              </p>
+            </>
+          ) : (
+            <>
+              <h2 className="text-[28px] font-bold tracking-[-0.4px] mb-1.5 text-[color:var(--ant-color-text)]">
+                {t('welcomeBack')}
+              </h2>
+              <p className="text-[14px] leading-relaxed text-[color:var(--gowind-secondary-text)]">
+                {t('loginDescription')}
+              </p>
+            </>
+          )}
+        </div>
 
-      {/* 登录表单卡片 —— 实底表面色 + 24px 大圆角 + 主色柔影（对齐 vben 认证面板） */}
-      <div className="rounded-3xl border border-[color:var(--ant-color-border-secondary)] bg-[color:var(--ant-color-bg-container)] p-8 shadow-[0_12px_40px_-8px_rgba(0,107,230,0.18)]">
+        {/* 平台登录 / 租户登录 分段切换 */}
+        <div className="mb-6">
+          <Segmented
+            block
+            size="middle"
+            className="login-mode-segmented"
+            value={loginMode}
+            onChange={(val) => handleModeChange(val as 'platform' | 'tenant')}
+            options={[
+              { label: t('platformLogin'), value: 'platform' },
+              { label: t('tenantLogin'), value: 'tenant' },
+            ]}
+          />
+        </div>
+
         <Form
+          form={form}
           name="login"
+          layout="vertical"
+          requiredMark={false}
           onFinish={handleSubmit}
           size="large"
           initialValues={{ remember: true }}
           className="login-form"
         >
-          <Form.Item name="tenant_code" className="login-form-item">
-            <Input
-              prefix={<UserOutlined />}
-              aria-label={t('tenantCodeLabel')}
-              placeholder={t('tenantCodePlaceholder')}
-              autoComplete="off"
-              onBlur={(e) => applyTenantBranding(e.target.value)}
-            />
-          </Form.Item>
+          {loginMode === 'tenant' && (
+            <Form.Item
+              name="tenant_code"
+              label={t('tenantCodeLabel')}
+              className="login-form-item"
+              rules={[
+                {
+                  required: true,
+                  message: t('tenantCodeRequired'),
+                },
+              ]}
+            >
+              <Input
+                ref={tenantRef}
+                prefix={<ApartmentOutlined />}
+                aria-label={t('tenantCodeLabel')}
+                placeholder={t('tenantCodePlaceholder')}
+                autoComplete="organization"
+                onBlur={(e) => applyTenantBranding(e.target.value)}
+              />
+            </Form.Item>
+          )}
 
           <Form.Item
             name="username"
+            label={t('usernameLabel')}
             className="login-form-item"
             rules={[
               {
@@ -321,6 +394,7 @@ const Login: React.FC = () => {
             ]}
           >
             <Input
+              ref={usernameRef}
               prefix={<UserOutlined />}
               aria-label={t('usernameLabel')}
               placeholder={t('usernamePlaceholder')}
@@ -330,7 +404,16 @@ const Login: React.FC = () => {
 
           <Form.Item
             name="password"
+            label={t('passwordLabel')}
             className="login-form-item"
+            extra={
+              capsLockOn ? (
+                <span className="inline-flex items-center gap-1 mt-1 text-xs text-[color:var(--gowind-warning-text)]">
+                  <WarningOutlined />
+                  <span>{t('capsLockOn')}</span>
+                </span>
+              ) : null
+            }
             rules={[
               {
                 required: true,
@@ -343,6 +426,9 @@ const Login: React.FC = () => {
               aria-label={t('passwordLabel')}
               placeholder={t('passwordPlaceholder')}
               autoComplete="current-password"
+              onKeyDown={handlePasswordKeyEvent}
+              onKeyUp={handlePasswordKeyEvent}
+              onBlur={() => setCapsLockOn(false)}
             />
           </Form.Item>
 
@@ -352,6 +438,7 @@ const Login: React.FC = () => {
           {captchaRequired && (
             <Form.Item
               name="captcha"
+              label={t('captchaLabel')}
               rules={[
                 {
                   required: true,
@@ -368,13 +455,22 @@ const Login: React.FC = () => {
             </Form.Item>
           )}
 
+          {/* 记住账号 与 忘记密码 同行左右分布 */}
           <Form.Item className="login-remember-item">
-            <Form.Item name="remember" valuePropName="checked" noStyle>
-              <Checkbox>{t('rememberAccount')}</Checkbox>
-            </Form.Item>
+            <div className="flex items-center justify-between">
+              <Form.Item name="remember" valuePropName="checked" noStyle>
+                <Checkbox>{t('rememberAccount')}</Checkbox>
+              </Form.Item>
+              <Link
+                to="/auth/forgot-password"
+                className="gowind-auth-link hover:opacity-80 text-[13px]"
+              >
+                {t('forgotPassword')}
+              </Link>
+            </div>
           </Form.Item>
 
-          <Form.Item className="login-form-item">
+          <Form.Item className="!mb-0">
             <Button
               type="primary"
               htmlType="submit"
@@ -412,19 +508,9 @@ const Login: React.FC = () => {
         </Form>
       </div>
 
-      {/* 底部链接 */}
-      <div className="mt-6 text-center text-[13px]">
-        <span className="text-[color:var(--ant-color-text-secondary)]">
-          {t('noAccount')}{' '}
-        </span>
-        {/* 忘记密码：邮件重置验证码两步流（/admin/v1/forgot-password 免鉴权） */}
-        <Link
-          to="/auth/forgot-password"
-          className="text-[color:var(--ant-color-text-secondary)] hover:text-[color:var(--ant-color-primary)]"
-          style={{ fontSize: 13 }}
-        >
-          {t('forgotPassword')}
-        </Link>
+      {/* 底部低打扰提示（替代原先语义割裂的「您没有账号？忘记密码」） */}
+      <div className="mt-5 text-center text-[12px] text-[color:var(--gowind-secondary-text)]">
+        {t('contactAdminHint')}
       </div>
     </div>
   );

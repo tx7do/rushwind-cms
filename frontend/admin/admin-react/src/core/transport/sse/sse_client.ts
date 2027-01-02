@@ -19,6 +19,7 @@ export class SSEClient {
   private eventSource: EventSource | null = null;
   // 存储事件监听器（键：事件名，值：回调数组）
   private handlers = new Map<SSEEventName, SSEEventHandler[]>();
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private status: SSEConnectionStatus = 'disconnected';
   private readonly transport: SSETransport;
 
@@ -106,7 +107,13 @@ export class SSEClient {
       // 连接关闭时尝试重连（排除手动关闭的情况）
       if (this.eventSource?.readyState === EventSource.CLOSED) {
         this.status = 'disconnected';
-        setTimeout(() => this.connect(), this.config.reconnectDelay);
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+        }
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          this.connect();
+        }, this.config.reconnectDelay);
       }
     });
   }
@@ -137,7 +144,7 @@ export class SSEClient {
           this.status = 'connected';
           this.triggerHandler('open', undefined, new Event('open'));
         } else {
-          throw new Error(`SSE 连接失败 ${response.status}`);
+          throw new Error(`SSE connection failed: ${response.status}`);
         }
       },
 
@@ -180,7 +187,7 @@ export class SSEClient {
         // 交给 catch 分支，进而调用 onerror），由 onerror 返回 reconnectDelay
         // 实现带退避的重连。
         this.status = 'disconnected';
-        throw new Error('SSE 连接关闭，准备重连');
+        throw new Error('SSE connection closed, reconnecting');
       },
     });
   }
@@ -189,6 +196,10 @@ export class SSEClient {
    * 关闭 SSE 连接
    */
   close(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.eventSource) {
       this.eventSource.close();
       this.eventSource = null;
@@ -207,7 +218,7 @@ export class SSEClient {
   connect(url?: string): Error | null {
     if (this.status === 'connected' || this.status === 'connecting') {
       console.warn('SSE 连接已存在或正在建立中');
-      return new Error('SSE 连接已存在或正在建立中');
+      return new Error('SSE connection already exists or is connecting');
     }
 
     const targetUrl = url === undefined || url === '' ? this.config.url : url;

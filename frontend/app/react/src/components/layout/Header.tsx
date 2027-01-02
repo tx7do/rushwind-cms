@@ -13,7 +13,7 @@ import {
     DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 
-import {useI18n} from '@/i18n';
+import {useI18n, locales, localeNativeNames} from '@/i18n';
 import {useI18nRouter} from '@/i18n/helpers/useI18nRouter';
 import {usePreferences} from '@/core/preferences';
 
@@ -72,7 +72,7 @@ export default function Header() {
                     type="button"
                     onClick={handleClickLogo}
                     className="flex shrink-0 items-center gap-2 rounded-lg p-1 transition-colors hover:bg-primary/10"
-                    aria-label="Go to homepage"
+                    aria-label={t('aria.go_to_homepage')}
                 >
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
@@ -92,15 +92,17 @@ export default function Header() {
                     <TopNavbar/>
                 </div>
 
-                {/* 桌面端搜索框 */}
-                <SearchBar/>
+                {/* 桌面端搜索框（<lg 平板宽度收起，避免挤压顶部导航） */}
+                <div className="shrink-0 max-lg:hidden">
+                    <SearchBar/>
+                </div>
 
                 {/* 桌面端功能按钮区 */}
                 <div className="flex shrink-0 items-center gap-1 max-md:hidden">
                     {/* 用户菜单 */}
                     <DropdownMenu modal={false}>
                         <DropdownMenuTrigger asChild>
-                            <Button variant="ghost" size="icon" aria-label="User menu">
+                            <Button variant="ghost" size="icon" aria-label={t('aria.user_menu')}>
                                 <User className="h-4 w-4"/>
                             </Button>
                         </DropdownMenuTrigger>
@@ -142,24 +144,23 @@ export default function Header() {
                     {/* 语言菜单 */}
                     <DropdownMenu modal={false}>
                         <DropdownMenuTrigger asChild>
-                            <Button variant="ghost" size="icon" aria-label="Language">
+                            <Button variant="ghost" size="icon" aria-label={t('aria.language')}>
                                 <Globe className="h-4 w-4"/>
                             </Button>
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end">
-                            <DropdownMenuItem onClick={() => changeLocale('zh-CN')}>
-                                简体中文
-                            </DropdownMenuItem>
-                            <DropdownMenuItem onClick={() => changeLocale('en-US')}>
-                                English
-                            </DropdownMenuItem>
+                            {locales.map(lng => (
+                                <DropdownMenuItem key={lng} onClick={() => changeLocale(lng)}>
+                                    {localeNativeNames[lng]}
+                                </DropdownMenuItem>
+                            ))}
                         </DropdownMenuContent>
                     </DropdownMenu>
 
                     {/* 主题菜单 */}
                     <DropdownMenu modal={false}>
                         <DropdownMenuTrigger asChild>
-                            <Button variant="ghost" size="icon" aria-label="Toggle theme">
+                            <Button variant="ghost" size="icon" aria-label={t('aria.toggle_theme')}>
                                 {themeIcon}
                             </Button>
                         </DropdownMenuTrigger>
@@ -184,7 +185,7 @@ export default function Header() {
                 <div className="flex shrink-0 items-center gap-1 md:hidden">
                     <DropdownMenu modal={false}>
                         <DropdownMenuTrigger asChild>
-                            <Button variant="ghost" size="icon" aria-label="Toggle theme">
+                            <Button variant="ghost" size="icon" aria-label={t('aria.toggle_theme')}>
                                 {themeIcon}
                             </Button>
                         </DropdownMenuTrigger>

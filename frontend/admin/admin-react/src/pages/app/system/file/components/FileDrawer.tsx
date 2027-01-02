@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ProFormInstance } from '@ant-design/pro-components';
 import {
   DrawerForm,
@@ -40,6 +40,15 @@ const FileDrawer: React.FC<FileDrawerProps> = ({
 
   const [confirmLoading, setConfirmLoading] = useState(false);
 
+  useEffect(() => {
+    if (!open) return;
+    if (mode === 'edit' && data) {
+      formRef.current?.setFieldsValue(data);
+    } else {
+      formRef.current?.resetFields();
+    }
+  }, [open, mode, data]);
+
   // 创建文件
   const createMutation = useCreateFile({
     onSuccess: () => {
@@ -67,7 +76,7 @@ const FileDrawer: React.FC<FileDrawerProps> = ({
   });
 
   // 提交表单
-  const handleSubmit = async (values: any) => {
+  const handleSubmit = async (values: Record<string, unknown>) => {
     setConfirmLoading(true);
 
     try {
@@ -87,7 +96,6 @@ const FileDrawer: React.FC<FileDrawerProps> = ({
       title={mode === 'create' ? t('common:modal.create', { moduleName: t('moduleName') }) : t('edit')}
       open={open}
       onValuesChange={handleValuesChange}
-      initialValues={mode === 'edit' ? { ...data } : undefined}
       onFinish={handleSubmit}
       submitter={{
         searchConfig: {

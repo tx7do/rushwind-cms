@@ -105,6 +105,17 @@ impl statsv1::stats_service_server::StatsService for StatsService {
             "SELECT COUNT(*)::bigint AS n FROM posts WHERE status = 'POST_STATUS_SCHEDULED'",
         )
         .await?;
+        let published_post_count = scalar(
+            "SELECT COUNT(*)::bigint AS n FROM posts WHERE status = 'POST_STATUS_PUBLISHED'",
+        )
+        .await?;
+        // 全站浏览累计 PV：interaction_counters 的 VIEW 口径（metric = 3），
+        // 与 get_engagement_distribution 的浏览口径一致。
+        let total_views = scalar(
+            "SELECT COALESCE(SUM(count), 0)::bigint AS n FROM interaction_counters \
+             WHERE metric = 3",
+        )
+        .await?;
 
         Ok(Response::new(statsv1::GetDashboardOverviewResponse {
             user_count,
@@ -122,6 +133,8 @@ impl statsv1::stats_service_server::StatsService for StatsService {
             pending_comment_count,
             draft_post_count,
             scheduled_post_count,
+            total_views,
+            published_post_count,
         }))
     }
 
@@ -358,8 +371,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_dashboard_overview_aggregates_the_fifteen_scalars() {
-        // Three entity counts, then the twelve raw scalar statements in
+    async fn get_dashboard_overview_aggregates_the_seventeen_scalars() {
+        // Three entity counts, then the fourteen raw scalar statements in
         // issue order.
         let state = Script::new()
             .q([count_row(3)])
@@ -377,6 +390,8 @@ mod tests {
             .q([scalar_row(6)])
             .q([scalar_row(2)])
             .q([scalar_row(1)])
+            .q([scalar_row(11)])
+            .q([scalar_row(60)])
             .state();
         let svc = StatsService {
             state: Arc::clone(&state),
@@ -397,13 +412,17 @@ mod tests {
         assert_eq!(resp.pending_comment_count, 6);
         assert_eq!(resp.draft_post_count, 2);
         assert_eq!(resp.scheduled_post_count, 1);
+        assert_eq!(resp.published_post_count, 11);
+        assert_eq!(resp.total_views, 60);
 
         let log = sql_log(&state.db);
-        assert_eq!(log.len(), 15);
+        assert_eq!(log.len(), 17);
         assert!(log[0].contains("sys_users"), "{}", log[0]);
         assert!(log[3].contains("interaction_counters"), "{}", log[3]);
         assert!(log[13].contains("POST_STATUS_DRAFT"), "{}", log[13]);
         assert!(log[14].contains("POST_STATUS_SCHEDULED"), "{}", log[14]);
+        assert!(log[15].contains("POST_STATUS_PUBLISHED"), "{}", log[15]);
+        assert!(log[16].contains("metric = 3"), "{}", log[16]);
 
         // A count failing answers Internal.
         let svc = StatsService {
