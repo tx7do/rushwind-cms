@@ -42,6 +42,10 @@ jobs:
       - uses: bufbuild/buf-setup-action@v1
         with:
           version: "1.73.0"
+          # Authenticated API requests: anonymous calls hit the 60 req/h
+          # per-IP limit and fail the setup step outright (seen on a
+          # ubuntu runner: "API rate limit exceeded for ...").
+          github_token: ${{ github.token }}
 
       # The api workspace resolves its six annotation modules through
       # buf.lock-pinned BSR deps (no vendored third_party tree) — cache
